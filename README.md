@@ -29,5 +29,5 @@ Review the exact archive source and repository commit. Produce fresh source evid
 | Release publish and startup from output | Passed |
 | HTTP smoke against published host | Passed |
 | JavaScript syntax | Passed |
-| Browser visual/accessibility | Pending in this verification cycle |
-| Container image and runtime | Pending. A container engine was unavailable. |
+| Browser visual/accessibility | Passed. Browser UI verified at 776x700: Foundation online, controlled error state on stopped backend, and recovery on refresh |
+| Container image and runtime | Blocked. Docker engine daemon unavailable on host (pipe not found) |
