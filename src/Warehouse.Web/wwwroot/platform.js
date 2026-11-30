@@ -32,7 +32,7 @@ async function checkStatus() {
     phase.textContent = platform.phase;
     version.textContent = platform.version;
     status.dataset.state = "ready";
-    status.textContent = "Foundation online";
+    status.textContent = "P01 platform online";
     detail.textContent = "The application responded to both checks.";
   } catch {
     status.dataset.state = "error";

@@ -116,8 +116,8 @@ public class P01FacilityAndStockIdentityTests : IClassFixture<TestWebApplication
         Assert.Equal(HttpStatusCode.OK, platformRes.StatusCode);
         var json = await platformRes.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("Multi-Warehouse Management & Distribution Execution", json.GetProperty("product").GetString());
-        Assert.Equal("P00", json.GetProperty("phase").GetString());
-        Assert.Equal("foundation", json.GetProperty("profile").GetString());
+        Assert.Equal("P01", json.GetProperty("phase").GetString());
+        Assert.Equal("facility-stock-identity", json.GetProperty("profile").GetString());
     }
 
     // -----------------------------------------------------------------------
@@ -837,8 +837,8 @@ public class ApiAuthorizationTests : IClassFixture<TestWebApplicationFactory>
 
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("Multi-Warehouse Management & Distribution Execution", json.GetProperty("product").GetString());
-        Assert.Equal("P00",        json.GetProperty("phase").GetString());
-        Assert.Equal("foundation", json.GetProperty("profile").GetString());
+        Assert.Equal("P01",                       json.GetProperty("phase").GetString());
+        Assert.Equal("facility-stock-identity", json.GetProperty("profile").GetString());
     }
 }
 
@@ -886,7 +886,7 @@ public class ProductionAuthTests : IClassFixture<ProductionWebApplicationFactory
         Assert.Equal(HttpStatusCode.OK, platformRes.StatusCode);
 
         var json = await platformRes.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal("P00", json.GetProperty("phase").GetString());
+        Assert.Equal("P01", json.GetProperty("phase").GetString());
     }
 }
 

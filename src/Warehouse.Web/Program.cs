@@ -106,8 +106,8 @@ app.MapHealthChecks("/health/ready", new Microsoft.AspNetCore.Diagnostics.Health
 app.MapGet("/api/v1/platform", () => TypedResults.Ok(new
 {
     product = "Multi-Warehouse Management & Distribution Execution",
-    phase = "P00",
-    profile = "foundation",
+    phase = "P01",
+    profile = "facility-stock-identity",
     version = typeof(Program).Assembly.GetName().Version?.ToString(3)
 })).AllowAnonymous();
 
