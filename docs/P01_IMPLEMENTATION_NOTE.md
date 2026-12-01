@@ -78,8 +78,9 @@ In Production (`ASPNETCORE_ENVIRONMENT=Production`):
 
 ### 2.6 Atomic Business Mutations & Audit Log Integrity
 
-- **Database Transaction Atomicity:** All 16 mutation endpoints across `MasterDataEndpoints.cs` execute business changes and audit log entries inside explicit EF Core transactions (`await using var tx = await db.Database.BeginTransactionAsync(ct); ... await tx.CommitAsync(ct);`). If audit logging fails, the transaction is rolled back, preventing orphaned master data changes.
+- **Database Transaction Atomicity:** All 17 mutation handlers in `MasterDataEndpoints.cs` execute inside explicit EF Core transactions (`await using var tx = await db.Database.BeginTransactionAsync(ct); ... await tx.CommitAsync(ct);`). Of these 17 mutation handlers, 16 domain master-data handlers write to `master_data_audit_logs` within the same transaction (`auditLog.LogChangeAsync`); if audit logging fails, the transaction rolls back and prevents orphaned master-data changes. The remaining mutation handler (`POST /users`, line 39) uses its own explicit transaction solely to persist the `PlatformUser` record and does not write a master-data audit log record. (`POST /items/{itemId:guid}/convert`, line 1224, is a read-only UOM calculation query without database mutation or transaction.)
 - **Audit Actor Integrity:** `AuditLogService.cs` always resolves the actor via `await _userContext.GetRequiredUserAsync()`. `ActorId` and `ActorUsername` are sourced directly from the validated `PlatformUser` entity. Request bodies cannot override or inject audit actor identity. Historical audit records cannot be modified or deleted via any endpoint.
+- **Historical Master-Data Version Preservation:** Not implemented in P01; entity updates modify state in-place while recording an append-only audit log entry. Full historical version preservation (such as temporal tables or effective-dated entity snapshots) requires a separate product/architecture decision.
 - **Warehouse-Filtered Audit Queries:**
   - `GET /api/v1/audit/master-data?organizationId={orgId}&warehouseId={warehouseId}`:
     - Verifies warehouse exists (404) and is active (403).
@@ -277,12 +278,88 @@ The following items are explicitly documented as **provisional decisions awaitin
   17. **Persistence Integrity & Change Capture (2 tests):** Explicit EF Core transactions commit business entity and audit log atomically; item update audit capture records complete before and after state diff.
   18. **Direct Scope Authorization Helper Tests (8 tests):** `ValidateWarehouseInventoryOwnerAssignmentAsync` verified for same-org inherent access, cross-org with active assignment, cross-org unassigned 403, inactive warehouse 403, inactive owner 403, inactive assignment 403, non-existent warehouse 404, and non-existent owner 404.
 
-### 6.2 Smoke Test Results
+### 6.2 Evidence Index Mapping
+
+The following index maps each acceptance check to its verified test method, expected outcome, observed outcome, and line reference:
+
+| Check ID | Requirement / Area | Test Method | Source Line | Expected Result | Observed Result | Evidence Reference |
+|---|---|---|:---:|---|---|---|
+| **CHK-01** | Multi-Tenant Org Boundary | `Auth17_Cross_Organization_Access_Denied` | Line 955 | HTTP 403 Forbidden | HTTP 403 Forbidden | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-02** | Warehouse Facility Boundary | `Auth18_Unauthorized_Warehouse_Access_Denied` | Line 966 | HTTP 403 Forbidden | HTTP 403 Forbidden | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-03** | Expired Warehouse Grant | `Auth19_Expired_Warehouse_Grant_Is_Denied` | Line 978 | HTTP 403 Forbidden | HTTP 403 Forbidden | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-04** | Inventory Owner Boundary | `Auth21_Inventory_Owner_Boundary_Enforced` | Line 1028 | HTTP 403 Forbidden | HTTP 403 Forbidden | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-05** | Shared SKU Across Owners | `Sku_Same_Sku_Under_Different_Owners_Permitted` | Line 922 | HTTP 201 Created | HTTP 201 Created | `P01AdditionalTests.cs` |
+| **CHK-06** | Duplicate SKU Within Owner | `Sku_Duplicate_Within_Same_Owner_Rejected` | Line 968 | HTTP 409 Conflict | HTTP 409 Conflict | `P01AdditionalTests.cs` |
+| **CHK-07** | Non-Negative Shelf Life | `TrackingPolicy_Negative_ShelfLife_On_Create_Rejected` | Line 482 | HTTP 400 Bad Request | HTTP 400 Bad Request | `P01AdditionalTests.cs` |
+| **CHK-08** | Positive UOM Multiplier | `Uom_Zero_Multiplier_Rejected_At_Creation` | Line 773 | HTTP 400 Bad Request | HTTP 400 Bad Request | `P01AdditionalTests.cs` |
+| **CHK-09** | Same-Unit UOM Guard | `Uom_SameUnit_Conversion_Rejected_At_Creation` | Line 818 | HTTP 400 Bad Request | HTTP 400 Bad Request | `P01AdditionalTests.cs` |
+| **CHK-10** | Transactional Audit Rollback | `Atomic_Business_Mutation_Rolls_Back_When_Audit_Fails` | Line 1349 | HTTP 500 & DB Rollback | HTTP 500 & DB Rollback | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-11** | Audit Actor Tamper Guard | `Auth24_Client_Cannot_Forge_Audit_Actor` | Line 1122 | HTTP 201 (Actor Pinned) | HTTP 201 (Actor Pinned) | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-12** | Impersonation Header Block | `Auth3_XUserId_Header_Cannot_Impersonate` | Line 507 | HTTP 401 Unauthorized | HTTP 401 Unauthorized | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-13** | Production Fail-Closed | `Auth8_9_Production_Protected_Endpoints_Return_401` | Line 863 | HTTP 401 Unauthorized | HTTP 401 Unauthorized | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-14A** | P00 Health Probe Preservation | `Check11_P00_Endpoints_Still_Work` | Line 104 | HTTP 200 OK (Live/Ready) | HTTP 200 OK (Live/Ready) | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-14B** | P01 Platform Metadata | `Check11_P00_Endpoints_Still_Work` | Line 104 | HTTP 200 OK (Phase P01) | HTTP 200 OK (Phase P01) | `P01FacilityAndStockIdentityTests.cs` |
+| **CHK-15** | Stock-on-Hand Schema Absence | `Check12_No_Stock_On_Hand_Exists_In_P01` | Line 127 | Relational Tables Absent | Relational Tables Absent | `P01FacilityAndStockIdentityTests.cs` |
+
+### 6.3 Multi-Tenant Fixture Verification
+
+Three test fixtures exercise P01 multi-tenant, facility, and inventory-owner isolation controls:
+
+**Fixture A — Comprehensive P01 Flow (`Check01_To_Check10_Comprehensive_P01_Facility_And_Stock_Identity_Flow`, lines 144–376, `P01FacilityAndStockIdentityTests.cs`):**
+- **Organizations:** `ORG-D Regional Distributor` (created by `adminUser`); `ORG-Foreign Logistics` (created by `foreignUser`)
+- **Warehouses:** `W-A` (`"Warehouse Alpha"`) and `W-B` (`"Warehouse Beta"`), both created under `ORG-D`
+- **Inventory Owners:** `DA` (`"Distributor Owner DA"`, under `ORG-D`); `DB` (`"Foreign Owner DB"`, under `ORG-Foreign`)
+- **Users & Grants:** `adminUser` (Administrator of `ORG-D`, granted warehouses on creation), `clerkUser` (Operator member in `ORG-D`, granted access to `W-A` only, later revoked), `foreignUser` (Administrator of `ORG-Foreign`)
+
+Verified scenarios in Fixture A:
+1. **Shared SKU Partitioning:** Both `DA` and `DB` created item SKU `MAT-1` (HTTP 201 Created), with distinct `Id` values and independent tracking policies (`Mandatory` vs `None`).
+2. **Duplicate SKU Collision:** Creating a duplicate SKU `MAT-1` under `DA` returned HTTP 409 Conflict.
+3. **Warehouse Grant Isolation & Revocation:** `clerkUser` accessed `W-A` (HTTP 200 OK), was denied access to `W-B` (HTTP 403 Forbidden), and was denied access to `W-A` after grant deletion (HTTP 403 Forbidden).
+4. **Cross-Organization & Cross-Owner Denial:** `foreignUser` was denied reading `ORG-D` (HTTP 403 Forbidden), reading `W-A` (HTTP 403 Forbidden), reading `DA`'s item (HTTP 403 Forbidden), and updating `DA`'s item (HTTP 403 Forbidden).
+
+**Fixture B — Scope Security Tests (`SeedBaseScenarioAsync`, lines 913–949, and isolated tests in `ScopeSecurityTests`, `P01FacilityAndStockIdentityTests.cs`):**
+- **Base Scenario (`SeedBaseScenarioAsync`):** Organizations `ORG-D-{guid}` (`admin`) and `ORG-F-{guid}` (`foreign`); one warehouse `WH-{guid}` under `ORG-D-{guid}`; `clerk` (Operator member in `ORG-D-{guid}` without a warehouse grant).
+- **CHK-01 (`Auth17`):** `foreignClient` denied access to `ORG-D-{guid}` (HTTP 403 Forbidden).
+- **CHK-02 (`Auth18`):** `clerkClient` (no warehouse grant) denied access to `WH-{guid}` (HTTP 403 Forbidden).
+- **CHK-03 (`Auth19`):** Uses a dedicated fixture (`Org_Exp_{guid}`, `WH-EXP-{guid}`) with an already-expired `ExpiresAtUtc` grant; access returns HTTP 403 Forbidden.
+- **CHK-04 (`Auth21`):** Creates owner `OWNER-DA` and item `SKU-21` under `ORG-D-{guid}`; `foreignClient` denied reading `OWNER-DA`'s item (HTTP 403 Forbidden).
+
+**Fixture C — SKU Partitioning & Cross-Org Owner Assignment (`P01AdditionalTests.cs`):**
+- **CHK-05 (`Sku_Same_Sku_Under_Different_Owners_Permitted`, lines 922–962):** Uses `orgA` (`SkuOrgA_{guid}`) / `ownerA` (`Owner A`, code `OA-{6}`) and `orgB` (`SkuOrgB_{guid}`) / `ownerB` (`Owner B`, code `OB-{6}`); both create SKU `MAT-SHARED` (HTTP 201 Created) with distinct `Item.Id` values.
+- **CHK-06 (`Sku_Duplicate_Within_Same_Owner_Rejected`, lines 968–994):** Uses `org` (`SkuDupOrg_{guid}`) / `owner` (`Dup Owner`, code `DUP-{6}`); first `MAT-DUP` returns HTTP 201 Created, duplicate `MAT-DUP` returns HTTP 409 Conflict.
+- **Cross-Owner Read & Cross-Org Assignment Isolation (`Sku_Cross_Owner_Item_Read_Denied`, lines 1033–1065; `InventoryOwnerWarehouseAssignmentTests`, lines 84–177):** Exercises `orgA`/`ownerA` vs `orgB`/`ownerB` (HTTP 403 Forbidden on cross-owner item read and unassigned cross-org warehouse assignment).
+
+### 6.4 Smoke Test Results
 - **Command:** `python scripts/smoke.py http://127.0.0.1:5080`
 - **Output:**
   `PASS: liveness, platform metadata, UI and assets, warehouse receipt route returns 404`
 - **Live Endpoint Checks:**
   - `GET /health/live` -> HTTP 200 `Healthy`
   - `GET /health/ready` -> HTTP 200 `Healthy`
-  - `GET /api/v1/platform` -> HTTP 200 `{"product":"Multi-Warehouse Management & Distribution Execution","phase":"P00","profile":"foundation","version":"0.1.0"}`
+  - `GET /api/v1/platform` -> HTTP 200 `{"product":"Multi-Warehouse Management & Distribution Execution","phase":"P01","profile":"facility-stock-identity","version":"0.1.0"}`
   - `GET /api/v1/users` -> HTTP 401 `Unauthorized` (anonymous access blocked)
+
+### 6.5 Repomix Snapshot Provenance & Audit Artifacts
+
+- **Repomix Tool Version:** `1.19.0` (verified via `npx repomix --version`)
+- **Committed HEAD Snapshot (`a3f1108`):**
+  - **Path:** `C:\Users\mahes\.gemini\antigravity\brain\f868d25a-9a46-4e86-82db-d26f0be9b63f\scratch\repomix-head-commit-snapshot.md`
+  - **Scope:** Generated from a clean `git archive HEAD` export at commit `a3f1108ddba76f534c423be81e626c83393533da` (51 tracked files; excludes `.git`, `bin/`, `obj/`, untracked audit artifacts; contains the **unpatched** committed `scripts/smoke.py`).
+  - **SHA-256 Hash:** `BAC6EAB9C75A346BEA4FB1E9859FE855A7DEF73A8A602E0A5A0916C096517D19`
+- **Working-Tree Snapshot (includes modified `scripts/smoke.py`):**
+  - **Path:** `c:\Users\mahes\Desktop\warehouse anti\Warehouse_Phase_0_dotNET_v0.1.0\repomix-p01-head-snapshot.md`
+  - **Scope:** Generated from the working tree (51 tracked files; excludes `P01-SHA256.txt`, `test-failures.txt`, `repomix-output.md`, `bin/**`, `obj/**`, `artifacts/**`; includes the **modified working-tree `scripts/smoke.py`** with `valid_contracts` validation). Note: despite `-head-` in the filename, its contents reflect the modified working tree rather than committed HEAD `a3f1108`.
+  - **SHA-256 Hash:** `E96159C79C7926269E0106DFC9768635C191090E190671E372E9BB2306BA1BC8`
+- **Earlier Tracked Snapshot (`repomix-p01-sanitized.md`):**
+  - **Path:** `c:\Users\mahes\Desktop\warehouse anti\Warehouse_Phase_0_dotNET_v0.1.0\repomix-p01-sanitized.md`
+  - **Scope:** 51 tracked files with unpatched `scripts/smoke.py`.
+  - **SHA-256 Hash:** `DE63E397EB1E1A2434255E77428D4AF2CD16CAE8793912051B21F19DCA042D62`
+- **Historical Baseline Artifact (`P01-SHA256.txt` & `repomix-output.md`):**
+  - **Recorded Hash in `P01-SHA256.txt`:** `648624619FFD7A9878AD0DC1E1E1D6B38737982D7A5CE270352E65AE4D1D1E16`
+  - **Provenance:** Matches `c:\Users\mahes\Desktop\warehouse anti\Warehouse_Phase_0_dotNET_v0.1.0\Warehouse_Phase_0\repomix-output.md`. Preserved untouched alongside `test-failures.txt`.
+
+---
+
+## 7. Review Readiness Declaration
+
+Implementation and automated verification are complete. The codebase passes all 86 unit and integration tests, enforces all identity and boundary controls, and maintains zero pending EF Core migrations. This implementation note and supporting evidence are prepared and **READY FOR MENTOR REVIEW**.

@@ -9,7 +9,14 @@ from urllib.request import urlopen
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base_url", nargs="?", default="http://127.0.0.1:5080")
-    base_url = parser.parse_args().base_url.rstrip("/")
+    parser.add_argument(
+        "--phase",
+        choices=["P00", "P01"],
+        default=None,
+        help="Expected phase contract (default: auto-detect supported phase P00 or P01)",
+    )
+    args = parser.parse_args()
+    base_url = args.base_url.rstrip("/")
 
     def get(path):
         with urlopen(base_url + path, timeout=5) as response:
@@ -20,14 +27,28 @@ def main():
         raise RuntimeError("Unexpected liveness response")
 
     content_type, metadata = get("/api/v1/platform")
-    expected = {
-        "product": "Multi-Warehouse Management & Distribution Execution",
-        "phase": "P00",
-        "profile": "foundation",
-        "version": "0.1.0",
-    }
-    if content_type != "application/json" or json.loads(metadata) != expected:
+    if content_type != "application/json":
         raise RuntimeError("Unexpected platform metadata")
+    payload = json.loads(metadata)
+    valid_contracts = {
+        "P00": "foundation",
+        "P01": "facility-stock-identity",
+    }
+    if (
+        payload.get("product") != "Multi-Warehouse Management & Distribution Execution"
+        or payload.get("version") != "0.1.0"
+    ):
+        raise RuntimeError("Unexpected platform metadata")
+
+    phase = payload.get("phase")
+    profile = payload.get("profile")
+
+    if args.phase:
+        if phase != args.phase or profile != valid_contracts.get(args.phase):
+            raise RuntimeError("Unexpected platform metadata")
+    else:
+        if phase not in valid_contracts or profile != valid_contracts[phase]:
+            raise RuntimeError("Unexpected platform metadata")
 
     content_type, page = get("/")
     if content_type != "text/html" or b'id="refresh"' not in page:
