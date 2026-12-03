@@ -1453,7 +1453,7 @@ public class UserManagementAuthorizationTests : IClassFixture<TestWebApplication
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<WarehouseDbContext>();
 
-        var admin = new PlatformUser { Id = Guid.NewGuid(), Username = $"admin_um_{Guid.NewGuid():N}", DisplayName = "Admin UM" };
+        var admin = new PlatformUser { Id = Guid.NewGuid(), Username = $"admin_um_{Guid.NewGuid():N}", DisplayName = "Admin UM", IsPlatformAdmin = true };
         var org = new Organization { Id = Guid.NewGuid(), Name = $"Org_UM_{Guid.NewGuid():N}", IsActive = true };
         var mbr = new OrganizationMembership { Id = Guid.NewGuid(), OrganizationId = org.Id, UserId = admin.Id, Role = "Administrator", IsActive = true };
 

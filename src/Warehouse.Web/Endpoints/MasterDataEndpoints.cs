@@ -11,14 +11,23 @@ namespace Warehouse.Web.Endpoints;
 
 public static class MasterDataEndpoints
 {
-    private static readonly HashSet<string> ValidOrganizationRoles = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, string> CanonicalOrganizationRoles = new(StringComparer.OrdinalIgnoreCase)
     {
-        "Administrator", "WarehouseAdmin", "InventoryManager", "Operator", "Auditor", "Viewer"
+        ["Administrator"] = "Administrator",
+        ["WarehouseAdmin"] = "WarehouseAdmin",
+        ["InventoryManager"] = "InventoryManager",
+        ["Operator"] = "Operator",
+        ["Auditor"] = "Auditor",
+        ["Viewer"] = "Viewer"
     };
 
-    private static readonly HashSet<string> ValidWarehouseRoles = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, string> CanonicalWarehouseRoles = new(StringComparer.OrdinalIgnoreCase)
     {
-        "WarehouseAdmin", "InventoryManager", "Operator", "Auditor", "Viewer"
+        ["WarehouseAdmin"] = "WarehouseAdmin",
+        ["InventoryManager"] = "InventoryManager",
+        ["Operator"] = "Operator",
+        ["Auditor"] = "Auditor",
+        ["Viewer"] = "Viewer"
     };
 
     public static void MapMasterDataEndpoints(this IEndpointRouteBuilder app)
@@ -31,24 +40,28 @@ public static class MasterDataEndpoints
 
         // -------------------------------------------------------------
         // Platform Users
-        // NOTE: User creation is a privileged administrative operation.
-        // The calling user must be an active Administrator in at least one
-        // organization. Newly created users do NOT automatically receive
-        // any organization memberships, warehouse grants, or elevated roles.
+        // NOTE: Global user creation requires trusted platform-level
+        // administration privilege (IsPlatformAdmin = true). Organization-level
+        // administrators (including self-service org creators) cannot create
+        // global platform users. Newly created users always start with
+        // IsPlatformAdmin = false and no organization/warehouse privileges.
+        // Platform identity events are recorded atomically in platform_identity_audit_logs.
         // -------------------------------------------------------------
         group.MapPost("/users", async (
             CreatePlatformUserRequest req,
             IUserContext userContext,
             WarehouseDbContext db,
+            IPlatformIdentityAuditService identityAudit,
             CancellationToken ct) =>
         {
             var caller = await userContext.GetRequiredUserAsync(ct);
 
-            var isAdmin = await db.OrganizationMemberships
-                .AnyAsync(m => m.UserId == caller.Id && m.IsActive && m.Role == "Administrator", ct);
-            if (!isAdmin)
+            if (!caller.IsPlatformAdmin)
             {
-                throw new ScopeSecurityException("User creation requires Administrator role in an active organization.", 403, "ROLE_INSUFFICIENT");
+                throw new ScopeSecurityException(
+                    "Global user creation requires platform-level administrator permission.",
+                    403,
+                    "PLATFORM_ADMIN_REQUIRED");
             }
 
             if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.DisplayName))
@@ -56,25 +69,48 @@ public static class MasterDataEndpoints
                 return Results.BadRequest(new { error = "Username and DisplayName are required." });
             }
 
-            var existing = await db.PlatformUsers.AnyAsync(u => u.Username == req.Username, ct);
+            var username = req.Username.Trim();
+            var existing = await db.PlatformUsers.AnyAsync(u => u.Username == username, ct);
             if (existing)
             {
-                return Results.Conflict(new { error = $"User with username '{req.Username}' already exists." });
+                return Results.Conflict(new { error = $"User with username '{username}' already exists." });
             }
 
             var user = new PlatformUser
             {
                 Id = Guid.NewGuid(),
-                Username = req.Username.Trim(),
+                Username = username,
                 DisplayName = req.DisplayName.Trim(),
                 Email = req.Email?.Trim(),
                 IsActive = true,
+                IsPlatformAdmin = false,
                 CreatedAtUtc = DateTimeOffset.UtcNow
             };
 
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             db.PlatformUsers.Add(user);
             await db.SaveChangesAsync(ct);
+
+            var afterState = new
+            {
+                user.Id,
+                user.Username,
+                user.DisplayName,
+                user.Email,
+                user.IsActive,
+                user.IsPlatformAdmin,
+                user.CreatedAtUtc
+            };
+            await identityAudit.LogUserEventAsync(
+                user.Id,
+                user.Username,
+                "CreatePlatformUser",
+                null,
+                afterState,
+                "POST /api/v1/users",
+                req.Reason?.Trim(),
+                ct);
+
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/users/{user.Id}", new PlatformUserDto(
@@ -87,7 +123,7 @@ public static class MasterDataEndpoints
 
             var administeredOrgIds = await db.OrganizationMemberships
                 .AsNoTracking()
-                .Where(m => m.UserId == caller.Id && m.IsActive && m.Role == "Administrator")
+                .Where(m => m.UserId == caller.Id && m.IsActive && m.Role.ToLower() == "administrator")
                 .Select(m => m.OrganizationId)
                 .ToListAsync(ct);
 
@@ -126,7 +162,7 @@ public static class MasterDataEndpoints
             {
                 var administeredOrgIds = await db.OrganizationMemberships
                     .AsNoTracking()
-                    .Where(m => m.UserId == caller.Id && m.IsActive && m.Role == "Administrator")
+                    .Where(m => m.UserId == caller.Id && m.IsActive && m.Role.ToLower() == "administrator")
                     .Select(m => m.OrganizationId)
                     .ToListAsync(ct);
 
@@ -157,6 +193,7 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IUserContext userContext,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(req.Name))
@@ -196,7 +233,13 @@ public static class MasterDataEndpoints
             db.OrganizationMemberships.Add(membership);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(org.Id, null, "Organization", org.Id.ToString(), "Create", null, org, null, ct);
+            var orgSnapshot = CreateOrganizationSnapshot(org);
+            await auditLog.LogChangeAsync(org.Id, null, "Organization", org.Id.ToString(), "Create", null, orgSnapshot, null, ct);
+            await versionService.RecordVersionAsync("Organization", org.Id.ToString(), org.Id, null, null, "Create", org.Id.ToString(), org.Name, null, orgSnapshot, null, ct);
+
+            var membershipSnapshot = CreateMembershipSnapshot(membership);
+            await versionService.RecordVersionAsync("OrganizationMembership", membership.Id.ToString(), org.Id, null, null, "Create", membership.UserId.ToString(), $"{callingUser.Username}:{membership.Role}", null, membershipSnapshot, null, ct);
+
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/organizations/{org.Id}", new OrganizationDto(
@@ -249,14 +292,15 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             await auth.AuthorizeOrganizationAccessAsync(orgId, "Administrator", ct);
 
             var trimmedRole = req.Role.Trim();
-            if (!ValidOrganizationRoles.Contains(trimmedRole))
+            if (!CanonicalOrganizationRoles.TryGetValue(trimmedRole, out var canonicalRole))
             {
-                return Results.BadRequest(new { error = $"Invalid role '{req.Role}'. Allowed organization roles: {string.Join(", ", ValidOrganizationRoles)}." });
+                return Results.BadRequest(new { error = $"Invalid role '{req.Role}'. Allowed organization roles: {string.Join(", ", CanonicalOrganizationRoles.Values)}." });
             }
 
             var targetUser = await db.PlatformUsers.FindAsync([req.UserId], ct);
@@ -283,7 +327,7 @@ public static class MasterDataEndpoints
                 Id = Guid.NewGuid(),
                 OrganizationId = orgId,
                 UserId = req.UserId,
-                Role = trimmedRole,
+                Role = canonicalRole,
                 IsActive = true,
                 CreatedAtUtc = DateTimeOffset.UtcNow
             };
@@ -292,7 +336,9 @@ public static class MasterDataEndpoints
             db.OrganizationMemberships.Add(membership);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(orgId, null, "OrganizationMembership", membership.Id.ToString(), "Create", null, membership, null, ct);
+            var snapshot = CreateMembershipSnapshot(membership);
+            await auditLog.LogChangeAsync(orgId, null, "OrganizationMembership", membership.Id.ToString(), "Create", null, snapshot, null, ct);
+            await versionService.RecordVersionAsync("OrganizationMembership", membership.Id.ToString(), orgId, null, null, "Create", membership.UserId.ToString(), $"{targetUser.Username}:{membership.Role}", null, snapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/organizations/{orgId}/memberships/{membership.Id}",
@@ -326,42 +372,70 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             await auth.AuthorizeOrganizationAccessAsync(orgId, "Administrator", ct);
 
+            string? canonicalRole = null;
+            if (!string.IsNullOrWhiteSpace(req.Role))
+            {
+                if (!CanonicalOrganizationRoles.TryGetValue(req.Role.Trim(), out canonicalRole))
+                {
+                    return Results.BadRequest(new { error = $"Invalid role '{req.Role}'. Allowed organization roles: {string.Join(", ", CanonicalOrganizationRoles.Values)}." });
+                }
+            }
+
+            var membershipId = await db.OrganizationMemberships
+                .AsNoTracking()
+                .Where(m => m.OrganizationId == orgId && m.UserId == userId)
+                .Select(m => (Guid?)m.Id)
+                .FirstOrDefaultAsync(ct);
+
+            if (!membershipId.HasValue)
+            {
+                return Results.NotFound(new { error = "Membership not found." });
+            }
+
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await versionService.AcquireEntityLockAsync("OrganizationMembership", membershipId.Value.ToString(), ct);
+
             var membership = await db.OrganizationMemberships
-                .FirstOrDefaultAsync(m => m.OrganizationId == orgId && m.UserId == userId, ct);
+                .Include(m => m.User)
+                .FirstOrDefaultAsync(m => m.Id == membershipId.Value, ct);
 
             if (membership == null)
             {
                 return Results.NotFound(new { error = "Membership not found." });
             }
 
-            var before = new { membership.Role, membership.IsActive };
+            var before = CreateMembershipSnapshot(membership);
+            bool wasActive = membership.IsActive;
 
-            if (!string.IsNullOrWhiteSpace(req.Role))
+            if (canonicalRole != null)
             {
-                var trimmedRole = req.Role.Trim();
-                if (!ValidOrganizationRoles.Contains(trimmedRole))
-                {
-                    return Results.BadRequest(new { error = $"Invalid role '{req.Role}'. Allowed organization roles: {string.Join(", ", ValidOrganizationRoles)}." });
-                }
-                membership.Role = trimmedRole;
+                membership.Role = canonicalRole;
             }
             if (req.IsActive.HasValue)
             {
                 membership.IsActive = req.IsActive.Value;
             }
 
-            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            string op = wasActive && !membership.IsActive
+                ? "Deactivate"
+                : (!wasActive && membership.IsActive ? "Reactivate" : "Update");
+
             await db.SaveChangesAsync(ct);
 
-            var after = new { membership.Role, membership.IsActive };
-            await auditLog.LogChangeAsync(orgId, null, "OrganizationMembership", membership.Id.ToString(), "Update", before, after, null, ct);
+            var after = CreateMembershipSnapshot(membership);
+            await auditLog.LogChangeAsync(orgId, null, "OrganizationMembership", membership.Id.ToString(), op, before, after, null, ct);
+            await versionService.RecordVersionAsync("OrganizationMembership", membership.Id.ToString(), orgId, null, null, op, membership.UserId.ToString(), $"{membership.User?.Username ?? userId.ToString()}:{membership.Role}", before, after, null, ct);
             await tx.CommitAsync(ct);
 
-            return Results.Ok(membership);
+            return Results.Ok(new OrganizationMembershipDto(
+                membership.Id, membership.OrganizationId, membership.UserId,
+                membership.User?.Username ?? string.Empty, membership.User?.DisplayName ?? string.Empty,
+                membership.Role, membership.IsActive, membership.CreatedAtUtc));
         });
 
         // -------------------------------------------------------------
@@ -374,6 +448,7 @@ public static class MasterDataEndpoints
             IScopeAuthorizationService auth,
             IUserContext userContext,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             await auth.AuthorizeOrganizationAccessAsync(orgId, "Administrator", ct);
@@ -400,12 +475,13 @@ public static class MasterDataEndpoints
                 CreatedAtUtc = DateTimeOffset.UtcNow
             };
 
+            WarehouseAccessGrant? initialGrant = null;
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             db.Warehouses.Add(warehouse);
 
             if (userContext.UserId.HasValue)
             {
-                var initialGrant = new WarehouseAccessGrant
+                initialGrant = new WarehouseAccessGrant
                 {
                     Id = Guid.NewGuid(),
                     WarehouseId = warehouse.Id,
@@ -419,7 +495,27 @@ public static class MasterDataEndpoints
 
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(orgId, warehouse.Id, "Warehouse", warehouse.Id.ToString(), "Create", null, warehouse, null, ct);
+            var warehouseSnapshot = CreateWarehouseSnapshot(warehouse);
+            await auditLog.LogChangeAsync(orgId, warehouse.Id, "Warehouse", warehouse.Id.ToString(), "Create", null, warehouseSnapshot, null, ct);
+            await versionService.RecordVersionAsync("Warehouse", warehouse.Id.ToString(), orgId, null, warehouse.Id, "Create", warehouse.Code, warehouse.Name, null, warehouseSnapshot, null, ct);
+
+            if (initialGrant != null)
+            {
+                await versionService.RecordVersionAsync(
+                    "WarehouseAccessGrant",
+                    initialGrant.Id.ToString(),
+                    orgId,
+                    null,
+                    warehouse.Id,
+                    "Create",
+                    initialGrant.UserId.ToString(),
+                    $"{userContext.Username ?? initialGrant.UserId.ToString()}:{initialGrant.GrantedRole}",
+                    null,
+                    CreateWarehouseGrantSnapshot(initialGrant),
+                    "Initial warehouse creator grant",
+                    ct);
+            }
+
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/warehouses/{warehouse.Id}", new WarehouseDto(
@@ -477,6 +573,7 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             var warehouse = await db.Warehouses.FindAsync([warehouseId], ct);
@@ -486,9 +583,9 @@ public static class MasterDataEndpoints
             await auth.AuthorizeOrganizationAccessAsync(warehouse.OperatingOrganizationId, "Administrator", ct);
 
             var trimmedRole = req.GrantedRole.Trim();
-            if (!ValidWarehouseRoles.Contains(trimmedRole))
+            if (!CanonicalWarehouseRoles.TryGetValue(trimmedRole, out var canonicalRole))
             {
-                return Results.BadRequest(new { error = $"Invalid warehouse role '{req.GrantedRole}'. Allowed warehouse roles: {string.Join(", ", ValidWarehouseRoles)}." });
+                return Results.BadRequest(new { error = $"Invalid warehouse role '{req.GrantedRole}'. Allowed warehouse roles: {string.Join(", ", CanonicalWarehouseRoles.Values)}." });
             }
 
             var targetUser = await db.PlatformUsers.FindAsync([req.UserId], ct);
@@ -520,7 +617,7 @@ public static class MasterDataEndpoints
                 Id = Guid.NewGuid(),
                 WarehouseId = warehouseId,
                 UserId = req.UserId,
-                GrantedRole = trimmedRole,
+                GrantedRole = canonicalRole,
                 IsActive = true,
                 GrantedAtUtc = DateTimeOffset.UtcNow,
                 ExpiresAtUtc = req.ExpiresAtUtc
@@ -530,7 +627,9 @@ public static class MasterDataEndpoints
             db.WarehouseAccessGrants.Add(grant);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseAccessGrant", grant.Id.ToString(), "Create", null, grant, null, ct);
+            var snapshot = CreateWarehouseGrantSnapshot(grant);
+            await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseAccessGrant", grant.Id.ToString(), "Create", null, snapshot, null, ct);
+            await versionService.RecordVersionAsync("WarehouseAccessGrant", grant.Id.ToString(), warehouse.OperatingOrganizationId, null, warehouseId, "Create", grant.UserId.ToString(), $"{targetUser.Username}:{grant.GrantedRole}", null, snapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/warehouses/{warehouseId}/grants/{grant.Id}", new WarehouseAccessGrantDto(
@@ -563,6 +662,7 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             var warehouse = await db.Warehouses.FindAsync([warehouseId], ct);
@@ -570,18 +670,30 @@ public static class MasterDataEndpoints
 
             await auth.AuthorizeOrganizationAccessAsync(warehouse.OperatingOrganizationId, "Administrator", ct);
 
+            var grantId = await db.WarehouseAccessGrants
+                .AsNoTracking()
+                .Where(g => g.WarehouseId == warehouseId && g.UserId == userId)
+                .Select(g => (Guid?)g.Id)
+                .FirstOrDefaultAsync(ct);
+
+            if (!grantId.HasValue) return Results.NotFound(new { error = "Grant not found." });
+
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await versionService.AcquireEntityLockAsync("WarehouseAccessGrant", grantId.Value.ToString(), ct);
+
             var grant = await db.WarehouseAccessGrants
-                .FirstOrDefaultAsync(g => g.WarehouseId == warehouseId && g.UserId == userId, ct);
+                .Include(g => g.User)
+                .FirstOrDefaultAsync(g => g.Id == grantId.Value, ct);
 
             if (grant == null) return Results.NotFound(new { error = "Grant not found." });
 
-            var before = new { grant.IsActive, grant.GrantedRole };
-
-            await using var tx = await db.Database.BeginTransactionAsync(ct);
-            grant.IsActive = false; // Soft-revocation preserves historical trace
+            var before = CreateWarehouseGrantSnapshot(grant);
+            grant.IsActive = false; // Soft-revocation preserves current row link and triggers version history
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseAccessGrant", grant.Id.ToString(), "Revoke", before, new { grant.IsActive }, "Grant revoked", ct);
+            var after = CreateWarehouseGrantSnapshot(grant);
+            await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseAccessGrant", grant.Id.ToString(), "Revoke", before, after, "Grant revoked", ct);
+            await versionService.RecordVersionAsync("WarehouseAccessGrant", grant.Id.ToString(), warehouse.OperatingOrganizationId, null, warehouseId, "Revoke", grant.UserId.ToString(), $"{grant.User?.Username ?? userId.ToString()}:{grant.GrantedRole}", before, after, "Grant revoked", ct);
             await tx.CommitAsync(ct);
 
             return Results.NoContent();
@@ -596,6 +708,7 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             var (warehouse, _) = await auth.AuthorizeWarehouseAccessAsync(warehouseId, "WarehouseAdmin", ct);
@@ -627,7 +740,9 @@ public static class MasterDataEndpoints
             db.WarehouseZones.Add(zone);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseZone", zone.Id.ToString(), "Create", null, zone, null, ct);
+            var snapshot = CreateZoneSnapshot(zone);
+            await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseZone", zone.Id.ToString(), "Create", null, snapshot, null, ct);
+            await versionService.RecordVersionAsync("WarehouseZone", zone.Id.ToString(), warehouse.OperatingOrganizationId, null, warehouseId, "Create", zone.Code, zone.Name, null, snapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/warehouses/{warehouseId}/zones/{zone.Id}", new WarehouseZoneDto(
@@ -661,6 +776,7 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             var (warehouse, _) = await auth.AuthorizeWarehouseAccessAsync(warehouseId, "WarehouseAdmin", ct);
@@ -677,10 +793,11 @@ public static class MasterDataEndpoints
                 return Results.Conflict(new { error = $"Bin '{code}' already exists in warehouse '{warehouse.Code}'." });
             }
 
+            WarehouseZone? zone = null;
             if (req.ZoneId.HasValue)
             {
-                var zoneExists = await db.WarehouseZones.AnyAsync(z => z.Id == req.ZoneId.Value && z.WarehouseId == warehouseId, ct);
-                if (!zoneExists) return Results.NotFound(new { error = "Zone not found in this warehouse." });
+                zone = await db.WarehouseZones.AsNoTracking().FirstOrDefaultAsync(z => z.Id == req.ZoneId.Value && z.WarehouseId == warehouseId, ct);
+                if (zone == null) return Results.NotFound(new { error = "Zone not found in this warehouse." });
             }
 
             var bin = new WarehouseBin
@@ -705,11 +822,13 @@ public static class MasterDataEndpoints
             db.WarehouseBins.Add(bin);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseBin", bin.Id.ToString(), "Create", null, bin, null, ct);
+            var snapshot = CreateBinSnapshot(bin, warehouse.OperatingOrganizationId, zone?.Code);
+            await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseBin", bin.Id.ToString(), "Create", null, snapshot, null, ct);
+            await versionService.RecordVersionAsync("WarehouseBin", bin.Id.ToString(), warehouse.OperatingOrganizationId, null, warehouseId, "Create", bin.Code, $"{warehouse.Code}:{bin.Code}", null, snapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/warehouses/{warehouseId}/bins/{bin.Id}", new WarehouseBinDto(
-                bin.Id, bin.WarehouseId, bin.ZoneId, null, bin.Code, bin.Aisle, bin.Rack, bin.Shelf, bin.Position, bin.BinType, bin.CapacityMaxVolume, bin.CapacityMaxWeight, bin.IsActive, bin.IsLocked, bin.CreatedAtUtc));
+                bin.Id, bin.WarehouseId, bin.ZoneId, zone?.Code, bin.Code, bin.Aisle, bin.Rack, bin.Shelf, bin.Position, bin.BinType, bin.CapacityMaxVolume, bin.CapacityMaxWeight, bin.IsActive, bin.IsLocked, bin.CreatedAtUtc));
         });
 
         group.MapGet("/warehouses/{warehouseId:guid}/bins", async (
@@ -770,18 +889,22 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             var (warehouse, _) = await auth.AuthorizeWarehouseAccessAsync(warehouseId, "WarehouseAdmin", ct);
 
-            var bin = await db.WarehouseBins.FirstOrDefaultAsync(b => b.Id == binId && b.WarehouseId == warehouseId, ct);
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await versionService.AcquireEntityLockAsync("WarehouseBin", binId.ToString(), ct);
+
+            var bin = await db.WarehouseBins
+                .Include(b => b.Zone)
+                .FirstOrDefaultAsync(b => b.Id == binId && b.WarehouseId == warehouseId, ct);
             if (bin == null) return Results.NotFound();
 
-            var before = new
-            {
-                bin.Aisle, bin.Rack, bin.Shelf, bin.Position, bin.BinType,
-                bin.CapacityMaxVolume, bin.CapacityMaxWeight, bin.IsActive, bin.IsLocked
-            };
+            var zoneCode = bin.Zone?.Code;
+            var before = CreateBinSnapshot(bin, warehouse.OperatingOrganizationId, zoneCode);
+            string previousLabel = $"{warehouse.Code}:{bin.Code}:{bin.BinType}";
 
             if (req.Aisle != null) bin.Aisle = req.Aisle;
             if (req.Rack != null) bin.Rack = req.Rack;
@@ -793,20 +916,40 @@ public static class MasterDataEndpoints
             if (req.IsActive.HasValue) bin.IsActive = req.IsActive.Value;
             if (req.IsLocked.HasValue) bin.IsLocked = req.IsLocked.Value;
 
-            await using var tx = await db.Database.BeginTransactionAsync(ct);
             await db.SaveChangesAsync(ct);
 
-            var after = new
-            {
-                bin.Aisle, bin.Rack, bin.Shelf, bin.Position, bin.BinType,
-                bin.CapacityMaxVolume, bin.CapacityMaxWeight, bin.IsActive, bin.IsLocked
-            };
+            var after = CreateBinSnapshot(bin, warehouse.OperatingOrganizationId, zoneCode);
 
             await auditLog.LogChangeAsync(warehouse.OperatingOrganizationId, warehouseId, "WarehouseBin", bin.Id.ToString(), "Update", before, after, req.Reason, ct);
+            await versionService.RecordVersionAsync("WarehouseBin", bin.Id.ToString(), warehouse.OperatingOrganizationId, null, warehouseId, "Update", bin.Code, previousLabel, before, after, req.Reason, ct);
             await tx.CommitAsync(ct);
 
             return Results.Ok(new WarehouseBinDto(
-                bin.Id, bin.WarehouseId, bin.ZoneId, null, bin.Code, bin.Aisle, bin.Rack, bin.Shelf, bin.Position, bin.BinType, bin.CapacityMaxVolume, bin.CapacityMaxWeight, bin.IsActive, bin.IsLocked, bin.CreatedAtUtc));
+                bin.Id, bin.WarehouseId, bin.ZoneId, zoneCode, bin.Code, bin.Aisle, bin.Rack, bin.Shelf, bin.Position, bin.BinType, bin.CapacityMaxVolume, bin.CapacityMaxWeight, bin.IsActive, bin.IsLocked, bin.CreatedAtUtc));
+        });
+
+        group.MapGet("/warehouses/{warehouseId:guid}/bins/{binId:guid}/versions", async (
+            Guid warehouseId,
+            Guid binId,
+            WarehouseDbContext db,
+            IScopeAuthorizationService auth,
+            CancellationToken ct) =>
+        {
+            await auth.AuthorizeWarehouseAccessAsync(warehouseId, null, ct);
+
+            var versions = await db.MasterDataVersions
+                .AsNoTracking()
+                .Where(v => v.EntityType == "WarehouseBin" && v.EntityId == binId.ToString() && v.WarehouseId == warehouseId)
+                .OrderBy(v => v.VersionNumber)
+                .Select(v => new MasterDataVersionDto(
+                    v.Id, v.EntityType, v.EntityId, v.VersionNumber,
+                    v.OrganizationId, v.InventoryOwnerId, v.WarehouseId,
+                    v.Operation, v.BusinessKey, v.BusinessLabel,
+                    v.PreviousStateJson, v.NewStateJson,
+                    v.ActorId, v.ActorUsername, v.TimestampUtc, v.Reason))
+                .ToListAsync(ct);
+
+            return Results.Ok(versions);
         });
 
         // -------------------------------------------------------------
@@ -818,6 +961,7 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             await auth.AuthorizeOrganizationAccessAsync(orgId, "Administrator", ct);
@@ -848,7 +992,9 @@ public static class MasterDataEndpoints
             db.InventoryOwners.Add(owner);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(orgId, null, "InventoryOwner", owner.Id.ToString(), "Create", null, owner, null, ct);
+            var snapshot = CreateOwnerSnapshot(owner);
+            await auditLog.LogChangeAsync(orgId, null, "InventoryOwner", owner.Id.ToString(), "Create", null, snapshot, null, ct);
+            await versionService.RecordVersionAsync("InventoryOwner", owner.Id.ToString(), orgId, owner.Id, null, "Create", owner.Code, owner.Name, null, snapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/inventory-owners/{owner.Id}", new InventoryOwnerDto(
@@ -889,15 +1035,17 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
-            var owner = await auth.AuthorizeInventoryOwnerAccessAsync(ownerId, ct);
+            var owner = await auth.AuthorizeInventoryOwnerAccessAsync(ownerId, "Operator", ct);
             var (warehouse, _) = await auth.AuthorizeWarehouseAccessAsync(req.WarehouseId, "WarehouseAdmin", ct);
+
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await versionService.AcquireEntityLockAsync("OwnerWarehouseAssignPair", $"{ownerId}:{req.WarehouseId}", ct);
 
             var exists = await db.InventoryOwnerWarehouseAssignments
                 .FirstOrDefaultAsync(a => a.InventoryOwnerId == ownerId && a.WarehouseId == req.WarehouseId, ct);
-
-            await using var tx = await db.Database.BeginTransactionAsync(ct);
 
             if (exists != null)
             {
@@ -905,10 +1053,15 @@ public static class MasterDataEndpoints
                 {
                     return Results.Conflict(new { error = "Inventory owner is already assigned to this warehouse." });
                 }
+
+                await versionService.AcquireEntityLockAsync("InventoryOwnerWarehouseAssignment", exists.Id.ToString(), ct);
+                var before = CreateOwnerAssignmentSnapshot(exists, owner.OrganizationId, warehouse.OperatingOrganizationId, warehouse.Code);
                 exists.IsActive = true;
                 await db.SaveChangesAsync(ct);
 
-                await auditLog.LogChangeAsync(owner.OrganizationId, req.WarehouseId, "InventoryOwnerWarehouseAssignment", exists.Id.ToString(), "Update", new { IsActive = false }, new { IsActive = true }, "Reactivated assignment", ct);
+                var after = CreateOwnerAssignmentSnapshot(exists, owner.OrganizationId, warehouse.OperatingOrganizationId, warehouse.Code);
+                await auditLog.LogChangeAsync(owner.OrganizationId, req.WarehouseId, "InventoryOwnerWarehouseAssignment", exists.Id.ToString(), "Reactivate", before, after, "Reactivated assignment", ct);
+                await versionService.RecordVersionAsync("InventoryOwnerWarehouseAssignment", exists.Id.ToString(), owner.OrganizationId, ownerId, req.WarehouseId, "Reactivate", $"{owner.Code}@{warehouse.Code}", $"{owner.Name} -> {warehouse.Name}", before, after, "Reactivated assignment", ct);
                 await tx.CommitAsync(ct);
 
                 return Results.Ok(new InventoryOwnerWarehouseAssignmentDto(exists.Id, exists.InventoryOwnerId, exists.WarehouseId, warehouse.Code, exists.IsActive, exists.CreatedAtUtc));
@@ -926,11 +1079,47 @@ public static class MasterDataEndpoints
             db.InventoryOwnerWarehouseAssignments.Add(assignment);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(owner.OrganizationId, req.WarehouseId, "InventoryOwnerWarehouseAssignment", assignment.Id.ToString(), "Create", null, assignment, null, ct);
+            var createSnapshot = CreateOwnerAssignmentSnapshot(assignment, owner.OrganizationId, warehouse.OperatingOrganizationId, warehouse.Code);
+            await auditLog.LogChangeAsync(owner.OrganizationId, req.WarehouseId, "InventoryOwnerWarehouseAssignment", assignment.Id.ToString(), "Create", null, createSnapshot, null, ct);
+            await versionService.RecordVersionAsync("InventoryOwnerWarehouseAssignment", assignment.Id.ToString(), owner.OrganizationId, ownerId, req.WarehouseId, "Create", $"{owner.Code}@{warehouse.Code}", $"{owner.Name} -> {warehouse.Name}", null, createSnapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/inventory-owners/{ownerId}/warehouse-assignments/{assignment.Id}",
                 new InventoryOwnerWarehouseAssignmentDto(assignment.Id, assignment.InventoryOwnerId, assignment.WarehouseId, warehouse.Code, assignment.IsActive, assignment.CreatedAtUtc));
+        });
+
+        group.MapDelete("/inventory-owners/{ownerId:guid}/warehouse-assignments/{warehouseId:guid}", async (
+            Guid ownerId,
+            Guid warehouseId,
+            WarehouseDbContext db,
+            IScopeAuthorizationService auth,
+            IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
+            CancellationToken ct) =>
+        {
+            var owner = await auth.AuthorizeInventoryOwnerAccessAsync(ownerId, "Operator", ct);
+            var (warehouse, _) = await auth.AuthorizeWarehouseAccessAsync(warehouseId, "WarehouseAdmin", ct);
+
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await versionService.AcquireEntityLockAsync("OwnerWarehouseAssignPair", $"{ownerId}:{warehouseId}", ct);
+
+            var assignment = await db.InventoryOwnerWarehouseAssignments
+                .FirstOrDefaultAsync(a => a.InventoryOwnerId == ownerId && a.WarehouseId == warehouseId, ct);
+
+            if (assignment == null) return Results.NotFound(new { error = "Assignment not found." });
+
+            await versionService.AcquireEntityLockAsync("InventoryOwnerWarehouseAssignment", assignment.Id.ToString(), ct);
+            var before = CreateOwnerAssignmentSnapshot(assignment, owner.OrganizationId, warehouse.OperatingOrganizationId, warehouse.Code);
+
+            assignment.IsActive = false;
+            await db.SaveChangesAsync(ct);
+
+            var after = CreateOwnerAssignmentSnapshot(assignment, owner.OrganizationId, warehouse.OperatingOrganizationId, warehouse.Code);
+            await auditLog.LogChangeAsync(owner.OrganizationId, warehouseId, "InventoryOwnerWarehouseAssignment", assignment.Id.ToString(), "Deactivate", before, after, "Deactivated assignment", ct);
+            await versionService.RecordVersionAsync("InventoryOwnerWarehouseAssignment", assignment.Id.ToString(), owner.OrganizationId, ownerId, warehouseId, "Deactivate", $"{owner.Code}@{warehouse.Code}", $"{owner.Name} -> {warehouse.Name}", before, after, "Deactivated assignment", ct);
+            await tx.CommitAsync(ct);
+
+            return Results.NoContent();
         });
 
         group.MapGet("/inventory-owners/{ownerId:guid}/warehouse-assignments", async (
@@ -961,9 +1150,10 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
-            var owner = await auth.AuthorizeInventoryOwnerAccessAsync(ownerId, ct);
+            var owner = await auth.AuthorizeInventoryOwnerAccessAsync(ownerId, "Operator", ct);
 
             if (string.IsNullOrWhiteSpace(req.Sku) || string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(req.BaseUom))
             {
@@ -1002,7 +1192,9 @@ public static class MasterDataEndpoints
             db.Items.Add(item);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(owner.OrganizationId, null, "Item", item.Id.ToString(), "Create", null, item, null, ct);
+            var snapshot = CreateItemSnapshot(item, owner.OrganizationId);
+            await auditLog.LogChangeAsync(owner.OrganizationId, null, "Item", item.Id.ToString(), "Create", null, snapshot, null, ct);
+            await versionService.RecordVersionAsync("Item", item.Id.ToString(), owner.OrganizationId, ownerId, null, "Create", item.Sku, item.Name, null, snapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/inventory-owners/{ownerId}/items/{item.Id}", new ItemDto(
@@ -1091,24 +1283,24 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
-            var owner = await auth.AuthorizeInventoryOwnerAccessAsync(ownerId, ct);
-
-            var item = await db.Items.FirstOrDefaultAsync(i => i.Id == itemId && i.InventoryOwnerId == ownerId, ct);
-            if (item == null) return Results.NotFound();
+            var owner = await auth.AuthorizeInventoryOwnerAccessAsync(ownerId, "Operator", ct);
 
             if (req.ShelfLifeDays.HasValue && req.ShelfLifeDays.Value < 0)
             {
                 return Results.BadRequest(new { error = "Shelf life days cannot be negative." });
             }
 
-            var before = new
-            {
-                item.Name, item.Description, item.LotTrackingPolicy,
-                item.SerialTrackingPolicy, item.ExpiryTrackingPolicy,
-                item.ShelfLifeDays, item.IsActive
-            };
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await versionService.AcquireEntityLockAsync("Item", itemId.ToString(), ct);
+
+            var item = await db.Items.FirstOrDefaultAsync(i => i.Id == itemId && i.InventoryOwnerId == ownerId, ct);
+            if (item == null) return Results.NotFound();
+
+            var before = CreateItemSnapshot(item, owner.OrganizationId);
+            string previousLabel = item.Name;
 
             if (!string.IsNullOrWhiteSpace(req.Name)) item.Name = req.Name.Trim();
             if (req.Description != null) item.Description = req.Description.Trim();
@@ -1119,23 +1311,42 @@ public static class MasterDataEndpoints
             if (req.IsActive.HasValue) item.IsActive = req.IsActive.Value;
             item.UpdatedAtUtc = DateTimeOffset.UtcNow;
 
-            await using var tx = await db.Database.BeginTransactionAsync(ct);
             await db.SaveChangesAsync(ct);
 
-            var after = new
-            {
-                item.Name, item.Description, item.LotTrackingPolicy,
-                item.SerialTrackingPolicy, item.ExpiryTrackingPolicy,
-                item.ShelfLifeDays, item.IsActive
-            };
+            var after = CreateItemSnapshot(item, owner.OrganizationId);
 
             await auditLog.LogChangeAsync(owner.OrganizationId, null, "Item", item.Id.ToString(), "Update", before, after, req.Reason, ct);
+            await versionService.RecordVersionAsync("Item", item.Id.ToString(), owner.OrganizationId, ownerId, null, "Update", item.Sku, previousLabel, before, after, req.Reason, ct);
             await tx.CommitAsync(ct);
 
             return Results.Ok(new ItemDto(
                 item.Id, item.InventoryOwnerId, item.Sku, item.Name, item.Description, item.BaseUom,
                 item.LotTrackingPolicy, item.SerialTrackingPolicy, item.ExpiryTrackingPolicy, item.ShelfLifeDays,
                 item.IsActive, item.CreatedAtUtc, item.UpdatedAtUtc, [], []));
+        });
+
+        group.MapGet("/inventory-owners/{ownerId:guid}/items/{itemId:guid}/versions", async (
+            Guid ownerId,
+            Guid itemId,
+            WarehouseDbContext db,
+            IScopeAuthorizationService auth,
+            CancellationToken ct) =>
+        {
+            await auth.AuthorizeInventoryOwnerAccessAsync(ownerId, ct);
+
+            var versions = await db.MasterDataVersions
+                .AsNoTracking()
+                .Where(v => v.EntityType == "Item" && v.EntityId == itemId.ToString() && v.InventoryOwnerId == ownerId)
+                .OrderBy(v => v.VersionNumber)
+                .Select(v => new MasterDataVersionDto(
+                    v.Id, v.EntityType, v.EntityId, v.VersionNumber,
+                    v.OrganizationId, v.InventoryOwnerId, v.WarehouseId,
+                    v.Operation, v.BusinessKey, v.BusinessLabel,
+                    v.PreviousStateJson, v.NewStateJson,
+                    v.ActorId, v.ActorUsername, v.TimestampUtc, v.Reason))
+                .ToListAsync(ct);
+
+            return Results.Ok(versions);
         });
 
         // -------------------------------------------------------------
@@ -1147,12 +1358,13 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             var item = await db.Items.Include(i => i.InventoryOwner).FirstOrDefaultAsync(i => i.Id == itemId, ct);
             if (item == null) return Results.NotFound(new { error = "Item not found." });
 
-            await auth.AuthorizeInventoryOwnerAccessAsync(item.InventoryOwnerId, ct);
+            await auth.AuthorizeInventoryOwnerAccessAsync(item.InventoryOwnerId, "Operator", ct);
 
             if (string.IsNullOrWhiteSpace(req.FromUom) || string.IsNullOrWhiteSpace(req.ToUom))
             {
@@ -1167,9 +1379,9 @@ public static class MasterDataEndpoints
                 return Results.BadRequest(new { error = "FromUom and ToUom cannot be the same unit." });
             }
 
-            if (req.Multiplier <= 0)
+            if (!TryValidateMultiplier(req.Multiplier, out var multiplierError))
             {
-                return Results.BadRequest(new { error = "Multiplier must be greater than zero." });
+                return Results.BadRequest(new { error = multiplierError });
             }
 
             var exists = await db.ItemUomConversions.AnyAsync(c => c.ItemId == itemId && c.FromUom == fromUom && c.ToUom == toUom, ct);
@@ -1193,10 +1405,62 @@ public static class MasterDataEndpoints
             db.ItemUomConversions.Add(conv);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(item.InventoryOwner!.OrganizationId, null, "ItemUomConversion", conv.Id.ToString(), "Create", null, conv, null, ct);
+            var orgId = item.InventoryOwner!.OrganizationId;
+            var snapshot = CreateConversionSnapshot(conv, item, orgId);
+            await auditLog.LogChangeAsync(orgId, null, "ItemUomConversion", conv.Id.ToString(), "Create", null, snapshot, null, ct);
+            await versionService.RecordVersionAsync("ItemUomConversion", conv.Id.ToString(), orgId, item.InventoryOwnerId, null, "Create", $"{conv.FromUom}->{conv.ToUom}", $"{item.Sku}: 1 {conv.FromUom} = {conv.Multiplier} {conv.ToUom}", null, snapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/items/{itemId}/conversions/{conv.Id}", new ItemUomConversionDto(
+                conv.Id, conv.ItemId, conv.FromUom, conv.ToUom, conv.Multiplier, conv.IsActive, conv.CreatedAtUtc));
+        });
+
+        group.MapPut("/items/{itemId:guid}/conversions/{conversionId:guid}", async (
+            Guid itemId,
+            Guid conversionId,
+            UpdateItemUomConversionRequest req,
+            WarehouseDbContext db,
+            IScopeAuthorizationService auth,
+            IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
+            CancellationToken ct) =>
+        {
+            var item = await db.Items.Include(i => i.InventoryOwner).FirstOrDefaultAsync(i => i.Id == itemId, ct);
+            if (item == null) return Results.NotFound(new { error = "Item not found." });
+
+            await auth.AuthorizeInventoryOwnerAccessAsync(item.InventoryOwnerId, "Operator", ct);
+
+            if (req.Multiplier.HasValue && !TryValidateMultiplier(req.Multiplier.Value, out var multiplierError))
+            {
+                return Results.BadRequest(new { error = multiplierError });
+            }
+
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await versionService.AcquireEntityLockAsync("ItemUomConversion", conversionId.ToString(), ct);
+
+            var conv = await db.ItemUomConversions.FirstOrDefaultAsync(c => c.Id == conversionId && c.ItemId == itemId, ct);
+            if (conv == null) return Results.NotFound(new { error = "UOM conversion not found." });
+
+            var orgId = item.InventoryOwner!.OrganizationId;
+            var before = CreateConversionSnapshot(conv, item, orgId);
+            string previousLabel = $"{item.Sku}: 1 {conv.FromUom} = {conv.Multiplier} {conv.ToUom}";
+            bool wasActive = conv.IsActive;
+
+            if (req.Multiplier.HasValue) conv.Multiplier = req.Multiplier.Value;
+            if (req.IsActive.HasValue) conv.IsActive = req.IsActive.Value;
+
+            string op = wasActive && !conv.IsActive
+                ? "Deactivate"
+                : (!wasActive && conv.IsActive ? "Reactivate" : "Update");
+
+            await db.SaveChangesAsync(ct);
+
+            var after = CreateConversionSnapshot(conv, item, orgId);
+            await auditLog.LogChangeAsync(orgId, null, "ItemUomConversion", conv.Id.ToString(), op, before, after, req.Reason, ct);
+            await versionService.RecordVersionAsync("ItemUomConversion", conv.Id.ToString(), orgId, item.InventoryOwnerId, null, op, $"{conv.FromUom}->{conv.ToUom}", previousLabel, before, after, req.Reason, ct);
+            await tx.CommitAsync(ct);
+
+            return Results.Ok(new ItemUomConversionDto(
                 conv.Id, conv.ItemId, conv.FromUom, conv.ToUom, conv.Multiplier, conv.IsActive, conv.CreatedAtUtc));
         });
 
@@ -1240,8 +1504,18 @@ public static class MasterDataEndpoints
 
             try
             {
-                var converted = uomConverter.ConvertQuantity(req.Quantity, req.FromUom, req.ToUom, item.BaseUom, item.UomConversions);
-                return Results.Ok(new ConvertQuantityResponse(req.Quantity, req.FromUom, converted, req.ToUom));
+                var calc = uomConverter.CalculateConversion(req.Quantity, req.FromUom, req.ToUom, item.BaseUom, item.UomConversions);
+                return Results.Ok(new ConvertQuantityResponse(
+                    req.Quantity,
+                    req.FromUom.Trim(),
+                    calc.ConvertedQuantity,
+                    req.ToUom.Trim(),
+                    calc.PrecisionScale,
+                    calc.WasRounded,
+                    calc.IsExact,
+                    calc.RoundingMode,
+                    calc.RemainderOrDifference,
+                    calc.RemainderUnit));
             }
             catch (Exception ex)
             {
@@ -1258,12 +1532,13 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             var item = await db.Items.Include(i => i.InventoryOwner).FirstOrDefaultAsync(i => i.Id == itemId, ct);
             if (item == null) return Results.NotFound(new { error = "Item not found." });
 
-            await auth.AuthorizeInventoryOwnerAccessAsync(item.InventoryOwnerId, ct);
+            await auth.AuthorizeInventoryOwnerAccessAsync(item.InventoryOwnerId, "Operator", ct);
 
             if (string.IsNullOrWhiteSpace(req.IdentifierType) || string.IsNullOrWhiteSpace(req.Value))
             {
@@ -1295,7 +1570,10 @@ public static class MasterDataEndpoints
             db.ItemIdentifiers.Add(identifier);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(item.InventoryOwner!.OrganizationId, null, "ItemIdentifier", identifier.Id.ToString(), "Create", null, identifier, null, ct);
+            var orgId = item.InventoryOwner!.OrganizationId;
+            var snapshot = CreateIdentifierSnapshot(identifier, item, orgId);
+            await auditLog.LogChangeAsync(orgId, null, "ItemIdentifier", identifier.Id.ToString(), "Create", null, snapshot, null, ct);
+            await versionService.RecordVersionAsync("ItemIdentifier", identifier.Id.ToString(), orgId, item.InventoryOwnerId, null, "Create", $"{identifier.IdentifierType}:{identifier.Value}", $"{item.Sku}:{identifier.IdentifierType}:{identifier.Value}", null, snapshot, null, ct);
             await tx.CommitAsync(ct);
 
             return Results.Created($"/api/v1/items/{itemId}/identifiers/{identifier.Id}", new ItemIdentifierDto(
@@ -1329,21 +1607,28 @@ public static class MasterDataEndpoints
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
             IAuditLogService auditLog,
+            IMasterDataVersionService versionService,
             CancellationToken ct) =>
         {
             var item = await db.Items.Include(i => i.InventoryOwner).FirstOrDefaultAsync(i => i.Id == itemId, ct);
             if (item == null) return Results.NotFound();
 
-            await auth.AuthorizeInventoryOwnerAccessAsync(item.InventoryOwnerId, ct);
+            await auth.AuthorizeInventoryOwnerAccessAsync(item.InventoryOwnerId, "Operator", ct);
+
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await versionService.AcquireEntityLockAsync("ItemIdentifier", identifierId.ToString(), ct);
 
             var idRec = await db.ItemIdentifiers.FirstOrDefaultAsync(d => d.Id == identifierId && d.ItemId == itemId, ct);
             if (idRec == null) return Results.NotFound();
 
-            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var orgId = item.InventoryOwner!.OrganizationId;
+            var before = CreateIdentifierSnapshot(idRec, item, orgId);
+
             db.ItemIdentifiers.Remove(idRec);
             await db.SaveChangesAsync(ct);
 
-            await auditLog.LogChangeAsync(item.InventoryOwner!.OrganizationId, null, "ItemIdentifier", identifierId.ToString(), "Delete", idRec, null, "Removed identifier", ct);
+            await auditLog.LogChangeAsync(orgId, null, "ItemIdentifier", identifierId.ToString(), "Delete", before, null, "Removed identifier", ct);
+            await versionService.RecordVersionAsync("ItemIdentifier", identifierId.ToString(), orgId, item.InventoryOwnerId, null, "Delete", $"{idRec.IdentifierType}:{idRec.Value}", $"{item.Sku}:{idRec.IdentifierType}:{idRec.Value}", before, null, "Removed identifier", ct);
             await tx.CommitAsync(ct);
 
             return Results.NoContent();
@@ -1361,9 +1646,11 @@ public static class MasterDataEndpoints
             [FromQuery] int? pageSize,
             WarehouseDbContext db,
             IScopeAuthorizationService auth,
+            IUserContext userContext,
             CancellationToken ct) =>
         {
-            await auth.AuthorizeOrganizationAccessAsync(organizationId, null, ct);
+            var membership = await auth.AuthorizeOrganizationAccessAsync(organizationId, null, ct);
+            var caller = await userContext.GetRequiredUserAsync(ct);
 
             int pageNumber = page.GetValueOrDefault(1) <= 0 ? 1 : page.GetValueOrDefault(1);
             int pageSizeValue = pageSize.GetValueOrDefault(50) <= 0 ? 50 : Math.Min(pageSize.GetValueOrDefault(50), 200);
@@ -1398,6 +1685,17 @@ public static class MasterDataEndpoints
                 await auth.AuthorizeWarehouseAccessAsync(warehouseId.Value, null, ct);
                 query = query.Where(l => l.WarehouseId == warehouseId.Value);
             }
+            else if (!membership.Role.Equals("Administrator", StringComparison.OrdinalIgnoreCase) &&
+                     !membership.Role.Equals("Auditor", StringComparison.OrdinalIgnoreCase))
+            {
+                var grantedWarehouseIds = await db.WarehouseAccessGrants
+                    .AsNoTracking()
+                    .Where(g => g.UserId == caller.Id && g.IsActive && (!g.ExpiresAtUtc.HasValue || g.ExpiresAtUtc > DateTimeOffset.UtcNow))
+                    .Select(g => g.WarehouseId)
+                    .ToListAsync(ct);
+
+                query = query.Where(l => !l.WarehouseId.HasValue || grantedWarehouseIds.Contains(l.WarehouseId.Value));
+            }
 
             if (!string.IsNullOrWhiteSpace(entityType)) query = query.Where(l => l.EntityType == entityType);
             if (!string.IsNullOrWhiteSpace(entityId)) query = query.Where(l => l.EntityId == entityId);
@@ -1415,5 +1713,330 @@ public static class MasterDataEndpoints
 
             return Results.Ok(new PagedResult<MasterDataAuditLogDto>(logs, totalCount, pageNumber, pageSizeValue));
         });
+
+        // -------------------------------------------------------------
+        // Master Data Historical Version Query (Scoped & Immutable)
+        // -------------------------------------------------------------
+        group.MapGet("/history/master-data", async (
+            [FromQuery] Guid organizationId,
+            [FromQuery] Guid? warehouseId,
+            [FromQuery] Guid? inventoryOwnerId,
+            [FromQuery] string? entityType,
+            [FromQuery] string? entityId,
+            [FromQuery] DateTimeOffset? asOfUtc,
+            [FromQuery] int? page,
+            [FromQuery] int? pageSize,
+            WarehouseDbContext db,
+            IScopeAuthorizationService auth,
+            IUserContext userContext,
+            CancellationToken ct) =>
+        {
+            var membership = await auth.AuthorizeOrganizationAccessAsync(organizationId, null, ct);
+            var caller = await userContext.GetRequiredUserAsync(ct);
+
+            int pageNumber = page.GetValueOrDefault(1) <= 0 ? 1 : page.GetValueOrDefault(1);
+            int pageSizeValue = pageSize.GetValueOrDefault(50) <= 0 ? 50 : Math.Min(pageSize.GetValueOrDefault(50), 200);
+
+            var query = db.MasterDataVersions
+                .AsNoTracking()
+                .Where(v => v.OrganizationId == organizationId);
+
+            if (warehouseId.HasValue)
+            {
+                var warehouse = await db.Warehouses
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(w => w.Id == warehouseId.Value, ct);
+
+                if (warehouse == null)
+                {
+                    throw new ScopeSecurityException($"Warehouse '{warehouseId.Value}' not found.", 404, "WAREHOUSE_NOT_FOUND");
+                }
+
+                if (!warehouse.IsActive)
+                {
+                    throw new ScopeSecurityException($"Warehouse '{warehouse.Code}' is inactive.", 403, "WAREHOUSE_INACTIVE");
+                }
+
+                if (warehouse.OperatingOrganizationId != organizationId)
+                {
+                    throw new ScopeSecurityException(
+                        $"Warehouse '{warehouseId.Value}' does not belong to organization '{organizationId}'.",
+                        400, "WAREHOUSE_ORGANIZATION_MISMATCH");
+                }
+
+                await auth.AuthorizeWarehouseAccessAsync(warehouseId.Value, null, ct);
+                query = query.Where(v => v.WarehouseId == warehouseId.Value);
+            }
+            else if (!membership.Role.Equals("Administrator", StringComparison.OrdinalIgnoreCase) &&
+                     !membership.Role.Equals("Auditor", StringComparison.OrdinalIgnoreCase))
+            {
+                var grantedWarehouseIds = await db.WarehouseAccessGrants
+                    .AsNoTracking()
+                    .Where(g => g.UserId == caller.Id && g.IsActive && (!g.ExpiresAtUtc.HasValue || g.ExpiresAtUtc > DateTimeOffset.UtcNow))
+                    .Select(g => g.WarehouseId)
+                    .ToListAsync(ct);
+
+                query = query.Where(v => !v.WarehouseId.HasValue || grantedWarehouseIds.Contains(v.WarehouseId.Value));
+            }
+
+            if (inventoryOwnerId.HasValue)
+            {
+                var owner = await auth.AuthorizeInventoryOwnerAccessAsync(inventoryOwnerId.Value, ct);
+                if (owner.OrganizationId != organizationId)
+                {
+                    throw new ScopeSecurityException(
+                        $"Inventory owner '{inventoryOwnerId.Value}' does not belong to organization '{organizationId}'.",
+                        400, "INVENTORY_OWNER_ORGANIZATION_MISMATCH");
+                }
+
+                query = query.Where(v => v.InventoryOwnerId == inventoryOwnerId.Value);
+            }
+
+            if (!string.IsNullOrWhiteSpace(entityType)) query = query.Where(v => v.EntityType == entityType);
+            if (!string.IsNullOrWhiteSpace(entityId)) query = query.Where(v => v.EntityId == entityId);
+            if (asOfUtc.HasValue) query = query.Where(v => v.TimestampUtc <= asOfUtc.Value);
+
+            var totalCount = await query.CountAsync(ct);
+
+            var versions = await query
+                .OrderByDescending(v => v.TimestampUtc)
+                .ThenByDescending(v => v.VersionNumber)
+                .Skip((pageNumber - 1) * pageSizeValue)
+                .Take(pageSizeValue)
+                .Select(v => new MasterDataVersionDto(
+                    v.Id, v.EntityType, v.EntityId, v.VersionNumber,
+                    v.OrganizationId, v.InventoryOwnerId, v.WarehouseId,
+                    v.Operation, v.BusinessKey, v.BusinessLabel,
+                    v.PreviousStateJson, v.NewStateJson,
+                    v.ActorId, v.ActorUsername, v.TimestampUtc, v.Reason))
+                .ToListAsync(ct);
+
+            return Results.Ok(new PagedResult<MasterDataVersionDto>(versions, totalCount, pageNumber, pageSizeValue));
+        });
+
+        // -------------------------------------------------------------
+        // Platform Identity Audit Query (Admin Scoped)
+        // -------------------------------------------------------------
+        group.MapGet("/audit/identity", async (
+            [FromQuery] Guid? targetUserId,
+            [FromQuery] string? operation,
+            [FromQuery] int? page,
+            [FromQuery] int? pageSize,
+            WarehouseDbContext db,
+            IUserContext userContext,
+            CancellationToken ct) =>
+        {
+            var caller = await userContext.GetRequiredUserAsync(ct);
+
+            var administeredOrgIds = await db.OrganizationMemberships
+                .AsNoTracking()
+                .Where(m => m.UserId == caller.Id && m.IsActive && m.Role.ToLower() == "administrator")
+                .Select(m => m.OrganizationId)
+                .ToListAsync(ct);
+
+            if (!caller.IsPlatformAdmin && administeredOrgIds.Count == 0)
+            {
+                throw new ScopeSecurityException("Reading platform identity audit logs requires platform-level or organization Administrator role.", 403, "ROLE_INSUFFICIENT");
+            }
+
+            int pageNumber = page.GetValueOrDefault(1) <= 0 ? 1 : page.GetValueOrDefault(1);
+            int pageSizeValue = pageSize.GetValueOrDefault(50) <= 0 ? 50 : Math.Min(pageSize.GetValueOrDefault(50), 200);
+
+            IQueryable<PlatformIdentityAuditLog> query = db.PlatformIdentityAuditLogs.AsNoTracking();
+            if (!caller.IsPlatformAdmin)
+            {
+                var visibleUserIds = await db.OrganizationMemberships
+                    .AsNoTracking()
+                    .Where(m => administeredOrgIds.Contains(m.OrganizationId) && m.IsActive)
+                    .Select(m => m.UserId)
+                    .Distinct()
+                    .ToListAsync(ct);
+
+                query = query.Where(l => l.ActorId == caller.Id || l.TargetUserId == caller.Id || visibleUserIds.Contains(l.TargetUserId));
+            }
+
+            if (targetUserId.HasValue) query = query.Where(l => l.TargetUserId == targetUserId.Value);
+            if (!string.IsNullOrWhiteSpace(operation)) query = query.Where(l => l.Operation == operation);
+
+            var totalCount = await query.CountAsync(ct);
+
+            var logs = await query
+                .OrderByDescending(l => l.TimestampUtc)
+                .Skip((pageNumber - 1) * pageSizeValue)
+                .Take(pageSizeValue)
+                .Select(l => new PlatformIdentityAuditLogDto(
+                    l.Id, l.ActorId, l.ActorUsername, l.TargetUserId, l.TargetUsername,
+                    l.Operation, l.TimestampUtc, l.BeforeStateJson, l.AfterStateJson, l.Source, l.Reason))
+                .ToListAsync(ct);
+
+            return Results.Ok(new PagedResult<PlatformIdentityAuditLogDto>(logs, totalCount, pageNumber, pageSizeValue));
+        });
     }
+
+    private static bool TryValidateMultiplier(decimal multiplier, out string error)
+    {
+        if (multiplier <= 0m)
+        {
+            error = "Multiplier must be greater than zero.";
+            return false;
+        }
+
+        if (multiplier > UomConversionService.MaxStoredNumeric18Scale6)
+        {
+            error = $"Multiplier cannot exceed {UomConversionService.MaxStoredNumeric18Scale6}.";
+            return false;
+        }
+
+        if (decimal.Round(multiplier, UomConversionService.OutputPrecisionScale, MidpointRounding.AwayFromZero) != multiplier)
+        {
+            error = $"Multiplier supports at most {UomConversionService.OutputPrecisionScale} decimal places to prevent silent rounding in PostgreSQL numeric(18,6).";
+            return false;
+        }
+
+        error = string.Empty;
+        return true;
+    }
+
+    private static object CreateOrganizationSnapshot(Organization org) => new
+    {
+        org.Id,
+        org.Name,
+        org.IsActive,
+        org.CreatedAtUtc
+    };
+
+    private static object CreateMembershipSnapshot(OrganizationMembership m) => new
+    {
+        m.Id,
+        m.OrganizationId,
+        m.UserId,
+        m.Role,
+        m.IsActive,
+        m.CreatedAtUtc
+    };
+
+    private static object CreateWarehouseSnapshot(global::Warehouse.Web.Domain.Warehouse w) => new
+    {
+        w.Id,
+        w.OperatingOrganizationId,
+        w.Code,
+        w.Name,
+        w.IsActive,
+        w.CreatedAtUtc
+    };
+
+    private static object CreateWarehouseGrantSnapshot(WarehouseAccessGrant g) => new
+    {
+        g.Id,
+        g.WarehouseId,
+        g.UserId,
+        g.GrantedRole,
+        g.IsActive,
+        g.GrantedAtUtc,
+        g.ExpiresAtUtc
+    };
+
+    private static object CreateZoneSnapshot(WarehouseZone z) => new
+    {
+        z.Id,
+        z.WarehouseId,
+        z.Code,
+        z.Name,
+        z.ZoneType,
+        z.IsActive,
+        z.CreatedAtUtc
+    };
+
+    private static object CreateBinSnapshot(WarehouseBin b, Guid organizationId, string? zoneCode) => new
+    {
+        b.Id,
+        OrganizationId = organizationId,
+        b.WarehouseId,
+        b.ZoneId,
+        ZoneCode = zoneCode,
+        b.Code,
+        b.Aisle,
+        b.Rack,
+        b.Shelf,
+        b.Position,
+        b.BinType,
+        b.CapacityMaxVolume,
+        b.CapacityMaxWeight,
+        b.IsActive,
+        b.IsLocked,
+        b.CreatedAtUtc
+    };
+
+    private static object CreateOwnerSnapshot(InventoryOwner o) => new
+    {
+        o.Id,
+        o.OrganizationId,
+        o.Code,
+        o.Name,
+        o.IsActive,
+        o.CreatedAtUtc
+    };
+
+    private static object CreateOwnerAssignmentSnapshot(
+        InventoryOwnerWarehouseAssignment a,
+        Guid ownerOrganizationId,
+        Guid warehouseOrganizationId,
+        string warehouseCode) => new
+    {
+        a.Id,
+        a.InventoryOwnerId,
+        OwnerOrganizationId = ownerOrganizationId,
+        a.WarehouseId,
+        WarehouseOrganizationId = warehouseOrganizationId,
+        WarehouseCode = warehouseCode,
+        a.IsActive,
+        a.CreatedAtUtc
+    };
+
+    private static object CreateItemSnapshot(Item item, Guid organizationId) => new
+    {
+        item.Id,
+        OrganizationId = organizationId,
+        item.InventoryOwnerId,
+        item.Sku,
+        item.Name,
+        item.Description,
+        item.BaseUom,
+        item.LotTrackingPolicy,
+        item.SerialTrackingPolicy,
+        item.ExpiryTrackingPolicy,
+        item.ShelfLifeDays,
+        item.IsActive,
+        item.CreatedAtUtc,
+        item.UpdatedAtUtc
+    };
+
+    private static object CreateConversionSnapshot(ItemUomConversion c, Item item, Guid organizationId) => new
+    {
+        c.Id,
+        c.ItemId,
+        item.InventoryOwnerId,
+        OrganizationId = organizationId,
+        ItemSku = item.Sku,
+        ItemBaseUom = item.BaseUom,
+        c.FromUom,
+        c.ToUom,
+        c.Multiplier,
+        c.IsActive,
+        c.CreatedAtUtc
+    };
+
+    private static object CreateIdentifierSnapshot(ItemIdentifier d, Item item, Guid organizationId) => new
+    {
+        d.Id,
+        d.ItemId,
+        item.InventoryOwnerId,
+        OrganizationId = organizationId,
+        ItemSku = item.Sku,
+        d.IdentifierType,
+        d.Value,
+        d.Uom,
+        d.IsActive,
+        d.CreatedAtUtc
+    };
 }

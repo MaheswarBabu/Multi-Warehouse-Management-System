@@ -6,7 +6,7 @@ public record OrganizationDto(Guid Id, string Name, bool IsActive, DateTimeOffse
 public record CreateOrganizationRequest(string Name);
 
 public record PlatformUserDto(Guid Id, string Username, string DisplayName, string? Email, bool IsActive, DateTimeOffset CreatedAtUtc);
-public record CreatePlatformUserRequest(string Username, string DisplayName, string? Email);
+public record CreatePlatformUserRequest(string Username, string DisplayName, string? Email, string? Reason = null);
 
 public record OrganizationMembershipDto(
     Guid Id,
@@ -151,9 +151,20 @@ public record ItemUomConversionDto(
     bool IsActive,
     DateTimeOffset CreatedAtUtc);
 public record CreateItemUomConversionRequest(string FromUom, string ToUom, decimal Multiplier);
+public record UpdateItemUomConversionRequest(decimal? Multiplier, bool? IsActive, string? Reason = null);
 
 public record ConvertQuantityRequest(decimal Quantity, string FromUom, string ToUom);
-public record ConvertQuantityResponse(decimal InputQuantity, string FromUom, decimal ConvertedQuantity, string ToUom);
+public record ConvertQuantityResponse(
+    decimal InputQuantity,
+    string FromUom,
+    decimal ConvertedQuantity,
+    string ToUom,
+    int PrecisionScale = 6,
+    bool WasRounded = false,
+    bool IsExact = true,
+    string RoundingMode = "Exact",
+    decimal RemainderOrDifference = 0m,
+    string? RemainderUnit = null);
 
 public record ItemIdentifierDto(
     Guid Id,
@@ -176,4 +187,35 @@ public record MasterDataAuditLogDto(
     string ActorUsername,
     DateTimeOffset TimestampUtc,
     string ChangeDetailsJson,
+    string? Reason);
+
+public record MasterDataVersionDto(
+    Guid Id,
+    string EntityType,
+    string EntityId,
+    int VersionNumber,
+    Guid? OrganizationId,
+    Guid? InventoryOwnerId,
+    Guid? WarehouseId,
+    string Operation,
+    string? BusinessKey,
+    string? BusinessLabel,
+    string? PreviousStateJson,
+    string? NewStateJson,
+    Guid ActorId,
+    string ActorUsername,
+    DateTimeOffset TimestampUtc,
+    string? Reason);
+
+public record PlatformIdentityAuditLogDto(
+    Guid Id,
+    Guid ActorId,
+    string ActorUsername,
+    Guid TargetUserId,
+    string TargetUsername,
+    string Operation,
+    DateTimeOffset TimestampUtc,
+    string? BeforeStateJson,
+    string AfterStateJson,
+    string? Source,
     string? Reason);

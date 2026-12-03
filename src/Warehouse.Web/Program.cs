@@ -56,6 +56,8 @@ builder.Services.AddAuthorization();
 builder.Services.AddScoped<IUserContext, UserContext>();
 builder.Services.AddScoped<IScopeAuthorizationService, ScopeAuthorizationService>();
 builder.Services.AddScoped<IAuditLogService, AuditLogService>();
+builder.Services.AddScoped<IMasterDataVersionService, MasterDataVersionService>();
+builder.Services.AddScoped<IPlatformIdentityAuditService, PlatformIdentityAuditService>();
 builder.Services.AddSingleton<IUomConversionService, UomConversionService>();
 
 var app = builder.Build();

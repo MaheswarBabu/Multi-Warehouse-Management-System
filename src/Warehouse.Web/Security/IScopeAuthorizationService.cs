@@ -16,6 +16,12 @@ public interface IScopeAuthorizationService
 
     Task<InventoryOwner> AuthorizeInventoryOwnerAccessAsync(
         Guid inventoryOwnerId,
+        CancellationToken cancellationToken = default)
+        => AuthorizeInventoryOwnerAccessAsync(inventoryOwnerId, null, cancellationToken);
+
+    Task<InventoryOwner> AuthorizeInventoryOwnerAccessAsync(
+        Guid inventoryOwnerId,
+        string? requiredRole,
         CancellationToken cancellationToken = default);
 
     Task ValidateWarehouseInventoryOwnerAssignmentAsync(

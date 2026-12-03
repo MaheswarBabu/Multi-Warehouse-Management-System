@@ -12,5 +12,7 @@ public sealed class PlatformUser
 
     public bool IsActive { get; set; } = true;
 
+    public bool IsPlatformAdmin { get; set; } = false;
+
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }

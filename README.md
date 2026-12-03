@@ -34,6 +34,37 @@ For database migration verification, run:
 dotnet ef migrations has-pending-model-changes --project src/Warehouse.Web/Warehouse.Web.csproj
 ```
 
+## Offline Platform Administrator Bootstrap and Recovery
+
+No public HTTP bootstrap endpoint exists. Self-service `POST /api/v1/organizations` grants `Administrator` membership only for the newly created organization and never grants `PlatformUser.IsPlatformAdmin`. Global user creation (`POST /api/v1/users`) requires `IsPlatformAdmin = true`.
+
+Initial provisioning and last-administrator recovery are **operational procedures requiring privileged PostgreSQL database access** by an authorized database operator (do not commit credentials or connection strings):
+
+1. On a fresh empty database where no user exists yet, insert the initial active user row first inside a transaction, or select an existing active user in `platform_users`.
+2. Promote the verified user inside a parameterized, transaction-safe `psql` session:
+
+```sql
+-- Connect as a privileged database operator:
+-- psql -h <host> -p <port> -U <privileged_db_operator> -d <database> -v target_username='initial_platform_admin'
+BEGIN;
+
+-- Verify the target user exists and is active (abort with ROLLBACK if 0 rows or inactive)
+SELECT "Id", "Username", "IsActive", "IsPlatformAdmin"
+FROM platform_users
+WHERE "Username" = :'target_username';
+
+UPDATE platform_users
+SET "IsPlatformAdmin" = TRUE
+WHERE "Username" = :'target_username'
+  AND "IsActive" = TRUE
+RETURNING "Id", "Username", "IsActive", "IsPlatformAdmin";
+
+COMMIT;
+```
+
+3. **Verify:** Run `SELECT "Id", "Username", "IsActive", "IsPlatformAdmin" FROM platform_users WHERE "IsPlatformAdmin" = TRUE;` and confirm `POST /api/v1/users` succeeds (`201 Created`) for that authenticated user.
+4. **Last-Admin Recovery:** If the last platform administrator becomes unavailable, repeat the privileged `BEGIN; ... COMMIT;` procedure for an active replacement user and, if needed, deactivate/demote the unavailable account (`"IsActive" = FALSE, "IsPlatformAdmin" = FALSE`) in the same transaction.
+
 ## Handoff
 
 P01 establishes the identity and master-data foundation for later warehouse execution phases. It includes organization membership, warehouse access grants, inventory-owner assignments, warehouse zones and bins, ownership-aware item records, UOM conversions, item identifiers, tracking-policy fields, and audit records.
@@ -47,8 +78,8 @@ P00 provides the engineering foundation. P01 extends it with facility, identity,
 | Check | Result |
 |---|---|
 | .NET 10 Release build | Passed |
-| Automated tests | Passed — 86 total, 0 failed, 0 skipped |
-| Application smoke test | Passed |
+| Automated tests | Passed — 103 total, 0 failed, 0 skipped |
+| Application smoke test | Passed (auto-detect & `--phase P01`) |
 | EF Core pending model changes check | Passed — no pending model changes |
-| Git staged whitespace check | Passed |
-| Repomix security pattern scan | Passed — zero matches across five checked patterns |
+| JS syntax check (`platform.js`) | Passed |
+| PostgreSQL triggers & schema readback | Passed — 5 migrations, 16 tables, 3 append-only triggers |

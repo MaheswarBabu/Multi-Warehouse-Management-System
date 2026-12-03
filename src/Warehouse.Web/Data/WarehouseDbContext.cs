@@ -35,6 +35,37 @@ public sealed class WarehouseDbContext(
 
     public DbSet<MasterDataAuditLog> MasterDataAuditLogs => Set<MasterDataAuditLog>();
 
+    public DbSet<MasterDataVersion> MasterDataVersions => Set<MasterDataVersion>();
+
+    public DbSet<PlatformIdentityAuditLog> PlatformIdentityAuditLogs => Set<PlatformIdentityAuditLog>();
+
+    public override int SaveChanges(bool acceptAllChangesOnSuccess)
+    {
+        EnforceAppendOnlyImmutability();
+        return base.SaveChanges(acceptAllChangesOnSuccess);
+    }
+
+    public override Task<int> SaveChangesAsync(
+        bool acceptAllChangesOnSuccess,
+        CancellationToken cancellationToken = default)
+    {
+        EnforceAppendOnlyImmutability();
+        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+
+    private void EnforceAppendOnlyImmutability()
+    {
+        foreach (var entry in ChangeTracker.Entries())
+        {
+            if (entry.State is EntityState.Modified or EntityState.Deleted &&
+                entry.Entity is MasterDataVersion or MasterDataAuditLog or PlatformIdentityAuditLog)
+            {
+                throw new InvalidOperationException(
+                    $"Append-only entity '{entry.Entity.GetType().Name}' cannot be modified or deleted.");
+            }
+        }
+    }
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -112,6 +143,10 @@ public sealed class WarehouseDbContext(
             entity.Property(x => x.IsActive)
                 .IsRequired()
                 .HasDefaultValue(true);
+
+            entity.Property(x => x.IsPlatformAdmin)
+                .IsRequired()
+                .HasDefaultValue(false);
 
             entity.Property(x => x.CreatedAtUtc)
                 .IsRequired()
@@ -534,6 +569,134 @@ public sealed class WarehouseDbContext(
                 x.EntityId
             });
 
+            entity.HasIndex(x => x.TimestampUtc);
+        });
+
+        modelBuilder.Entity<MasterDataVersion>(entity =>
+        {
+            entity.ToTable("master_data_versions");
+
+            entity.HasKey(x => x.Id);
+
+            entity.Property(x => x.EntityType)
+                .IsRequired()
+                .HasMaxLength(100);
+
+            entity.Property(x => x.EntityId)
+                .IsRequired()
+                .HasMaxLength(100);
+
+            entity.Property(x => x.VersionNumber)
+                .IsRequired();
+
+            entity.Property(x => x.Operation)
+                .IsRequired()
+                .HasMaxLength(50);
+
+            entity.Property(x => x.BusinessKey)
+                .HasMaxLength(200);
+
+            entity.Property(x => x.BusinessLabel)
+                .HasMaxLength(250);
+
+            entity.Property(x => x.PreviousStateJson)
+                .HasColumnType("jsonb");
+
+            entity.Property(x => x.NewStateJson)
+                .HasColumnType("jsonb");
+
+            entity.Property(x => x.ActorUsername)
+                .IsRequired()
+                .HasMaxLength(100);
+
+            entity.Property(x => x.TimestampUtc)
+                .IsRequired()
+                .HasColumnType("timestamp with time zone");
+
+            entity.Property(x => x.Reason)
+                .HasMaxLength(500);
+
+            entity.HasOne<Organization>()
+                .WithMany()
+                .HasForeignKey(x => x.OrganizationId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<InventoryOwner>()
+                .WithMany()
+                .HasForeignKey(x => x.InventoryOwnerId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<global::Warehouse.Web.Domain.Warehouse>()
+                .WithMany()
+                .HasForeignKey(x => x.WarehouseId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasIndex(x => new
+            {
+                x.EntityType,
+                x.EntityId,
+                x.VersionNumber
+            }).IsUnique();
+
+            entity.HasIndex(x => new
+            {
+                x.OrganizationId,
+                x.EntityType,
+                x.EntityId
+            });
+
+            entity.HasIndex(x => x.InventoryOwnerId);
+            entity.HasIndex(x => x.WarehouseId);
+            entity.HasIndex(x => x.TimestampUtc);
+        });
+
+        modelBuilder.Entity<PlatformIdentityAuditLog>(entity =>
+        {
+            entity.ToTable("platform_identity_audit_logs");
+
+            entity.HasKey(x => x.Id);
+
+            entity.Property(x => x.ActorUsername)
+                .IsRequired()
+                .HasMaxLength(100);
+
+            entity.Property(x => x.TargetUsername)
+                .IsRequired()
+                .HasMaxLength(100);
+
+            entity.Property(x => x.Operation)
+                .IsRequired()
+                .HasMaxLength(50);
+
+            entity.Property(x => x.TimestampUtc)
+                .IsRequired()
+                .HasColumnType("timestamp with time zone");
+
+            entity.Property(x => x.BeforeStateJson)
+                .HasColumnType("jsonb");
+
+            entity.Property(x => x.AfterStateJson)
+                .IsRequired()
+                .HasColumnType("jsonb");
+
+            entity.Property(x => x.Source)
+                .HasMaxLength(100);
+
+            entity.Property(x => x.Reason)
+                .HasMaxLength(500);
+
+            entity.HasOne<PlatformUser>()
+                .WithMany()
+                .HasForeignKey(x => x.ActorId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<PlatformUser>()
+                .WithMany()
+                .HasForeignKey(x => x.TargetUserId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasIndex(x => x.TargetUserId);
+            entity.HasIndex(x => x.ActorId);
             entity.HasIndex(x => x.TimestampUtc);
         });
     }

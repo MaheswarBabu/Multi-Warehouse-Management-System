@@ -110,6 +110,7 @@ public sealed class ScopeAuthorizationService : IScopeAuthorizationService
 
     public async Task<InventoryOwner> AuthorizeInventoryOwnerAccessAsync(
         Guid inventoryOwnerId,
+        string? requiredRole,
         CancellationToken cancellationToken = default)
     {
         var owner = await _dbContext.InventoryOwners
@@ -126,7 +127,7 @@ public sealed class ScopeAuthorizationService : IScopeAuthorizationService
             throw new ScopeSecurityException($"Inventory owner '{owner.Code}' is inactive.", 403, "INVENTORY_OWNER_INACTIVE");
         }
 
-        await AuthorizeOrganizationAccessAsync(owner.OrganizationId, null, cancellationToken);
+        await AuthorizeOrganizationAccessAsync(owner.OrganizationId, requiredRole, cancellationToken);
 
         return owner;
     }

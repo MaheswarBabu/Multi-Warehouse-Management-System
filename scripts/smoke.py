@@ -69,6 +69,24 @@ def main():
     else:
         raise RuntimeError("Expected a 404 for the warehouse receipt route")
 
+    if phase == "P01":
+        ready_type, ready_body = get("/health/ready")
+        if ready_type != "text/plain" or ready_body.decode().strip() != "Healthy":
+            raise RuntimeError("Unexpected readiness response")
+
+        for protected_path in [
+            "/api/v1/users",
+            "/api/v1/audit/identity",
+            "/api/v1/history/master-data?organizationId=00000000-0000-0000-0000-000000000000",
+        ]:
+            try:
+                get(protected_path)
+            except HTTPError as error:
+                if error.code != 401:
+                    raise RuntimeError(f"Expected 401 for unauthenticated {protected_path}, got {error.code}")
+            else:
+                raise RuntimeError(f"Expected 401 for unauthenticated {protected_path}")
+
     print("PASS: liveness, platform metadata, UI and assets, warehouse receipt route returns 404")
 
 
