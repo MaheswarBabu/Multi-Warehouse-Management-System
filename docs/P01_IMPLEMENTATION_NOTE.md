@@ -384,12 +384,12 @@ Verified scenarios in Fixture A:
 ### 6.5 Repomix Snapshot Provenance & Historical Audit Artifacts
 
 - **Repomix Tool Version:** `1.19.0` (verified via `npx repomix --version`)
-- **Current Working-Tree Snapshot (Uncommitted Pre-Documentation-Restoration State):**
-  - **Path:** `C:\Users\mahes\Desktop\warehouse anti\Warehouse_Phase_0_dotNET_v0.1.0\repomix-p01-corrected-worktree.md`
-  - **Scope:** Working-tree snapshot (62 files; excludes `bin/**`, `obj/**`, `artifacts/**`, `.git/**`, `.vs/**`, `**/__pycache__/**`, `P01-SHA256.txt`, `test-failures.txt`, `repomix-output.md`). This is explicitly a **working-tree** snapshot—not a committed-source snapshot—and does not include the subsequent documentation restoration edits.
-  - **SHA-256 Hash:** `D0B27F7AAEB84D34B04289376B0730DA908E34BF9140A130070706784E99905F` (recorded in `Warehouse_Execution_Tracker.xlsx`). A final committed-source Repomix snapshot will be generated after commit authorization.
+- **Submitted Committed-Source Snapshot (`9d3ed4a`):**
+  - **File:** `repomix-p01-committed-9d3ed4a.md` (`C:\Users\mahes\Desktop\warehouse anti\Warehouse_Phase_0_dotNET_v0.1.0\repomix-p01-committed-9d3ed4a.md`)
+  - **Git Archive Provenance:** Generated from a clean `git archive` export of commit `9d3ed4adf7932a5921c897473b4e88d57157be2d`, containing the P01 implementation and documented acceptance evidence. In a subsequent Git verification, both local `master` and remote `origin/master` were confirmed to point to this commit.
+  - **SHA-256 Hash Verification:** `1F994C129C921F0C20C429545DC35E6FEB79110F6E970D8667ABFA5EABC59AA3` (the submitted snapshot file's SHA-256 hash was independently calculated and matched this recorded hash; hash verification confirms file integrity separately from the Git archive provenance above).
 
-#### Historical Pre-Correction Snapshots (Preserved from `HEAD` `f72691fe4b2e557ce45e09b6d60ec7272426597`)
+#### Historical Pre-Correction Snapshots (Preserved from Prior Baseline `f72691fe4b2e557ce45e09b6d60ec7272426597`)
 - **Historical Committed Snapshot (`a3f1108`):**
   - **Path:** `C:\Users\mahes\.gemini\antigravity\brain\f868d25a-9a46-4e86-82db-d26f0be9b63f\scratch\repomix-head-commit-snapshot.md`
   - **Scope:** Generated from a clean `git archive HEAD` export at commit `a3f1108ddba76f534c423be81e626c83393533da` (51 tracked files; excludes `.git`, `bin/`, `obj/`, untracked audit artifacts; contains the unpatched committed `scripts/smoke.py`).
@@ -410,4 +410,7 @@ Verified scenarios in Fixture A:
 
 ## 7. Review Readiness Declaration
 
-All P01 mentor corrections and final security/concurrency hardening have been implemented and verified locally (`103 passed, 0 failed, 0 skipped`, 5 applied migrations with 0 pending model changes, PostgreSQL immutability triggers verified, published Release host smoke checks passing). Uncommitted changes remain on `master` (parent `f72691fe4b2e557ce45e09b6d60ec7272426597`) pending user review and commit authorization. **READY FOR MENTOR RE-REVIEW**.
+- **P01 Implementation Commit:** `9d3ed4adf7932a5921c897473b4e88d57157be2d` (local `master` and remote `origin/master` verified to point to this exact commit).
+- **Status:** The P01 implementation and acceptance evidence (`103 passed, 0 failed, 0 skipped`, 5 applied EF Core migrations with 0 pending model changes, negative authorization, concurrent-update, append-only history, and UOM boundary tests, PostgreSQL immutability triggers, and Release smoke checks) are committed and pushed, and the submitted Repomix snapshot (`repomix-p01-committed-9d3ed4a.md`, SHA-256 `1F994C129C921F0C20C429545DC35E6FEB79110F6E970D8667ABFA5EABC59AA3`) hash has been independently verified.
+- **Known Retained Limitations:** Production JWT/OIDC identity-provider integration has not been implemented (Production fails closed with HTTP 401); fresh empty-database migration installation was not independently verified; Docker container runtime verification was not performed; `WM-OQ-01` and `WM-OQ-02` remain unresolved policy questions; existing historical bin snapshots created before the `ZoneCode` correction may not contain `ZoneCode`.
+- **Closure Disposition:** **READY FOR FINAL MENTOR EVIDENCE REVIEW AND FORMAL CLOSURE** (mentor closure and P02 authorization remain pending formal mentor approval).
